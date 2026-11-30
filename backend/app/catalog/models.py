@@ -18,10 +18,13 @@ class Menu(SyncBaseModel):
     __tablename__ = "menus"
 
     category_id = Column(String(36), ForeignKey("categories.id"), nullable=False, index=True)
+    menu_code = Column(String(50), unique=True, nullable=True, index=True)
     name = Column(String(150), nullable=False)
     description = Column(Text, nullable=True)
-    image_url = Column(String(255), nullable=True)
+    temperature_type = Column(String(20), default="PILIHAN", nullable=False)
     base_price = Column(Numeric(15, 2), default=0.00, nullable=False)
+    hpp_hot = Column(Numeric(15, 2), nullable=True)
+    hpp_iced = Column(Numeric(15, 2), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
     is_available = Column(Boolean, default=True, nullable=False)  # False if ingredients run out
 
@@ -29,6 +32,14 @@ class Menu(SyncBaseModel):
     variants = relationship("MenuVariant", back_populates="menu", cascade="all, delete-orphan")
     recipes = relationship("Recipe", back_populates="menu", cascade="all, delete-orphan")
     channel_prices = relationship("MenuChannelPrice", back_populates="menu", cascade="all, delete-orphan")
+
+
+class PricingSetting(SyncBaseModel):
+    __tablename__ = "pricing_settings"
+
+    auto_price_enabled = Column(Boolean, default=False, nullable=False)
+    markup_percent = Column(Numeric(7, 2), default=0.00, nullable=False)
+    rounding = Column(String(20), default="100", nullable=False)
 
 
 class MenuVariant(SyncBaseModel):

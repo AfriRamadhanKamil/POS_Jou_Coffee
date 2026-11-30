@@ -31,6 +31,22 @@ ROLE_SUPER_ADMIN = "super_admin"
 ALL_ROLES = [ROLE_KASIR, ROLE_ADMIN, ROLE_SUPER_ADMIN]
 
 
+def default_permissions_for_role(role):
+    if role == ROLE_SUPER_ADMIN:
+        return {"*"}
+    if role == ROLE_ADMIN:
+        return {
+            "pos.view", "pos.approve", "orders.view", "orders.edit", "orders.delete",
+            "reports.view", "expenses.view", "expenses.manage",
+            "cash.view", "cash.manage", "management.view",
+            "menu.manage", "inventory.manage", "channel.manage", "table.manage",
+        }
+    return {
+        "pos.view", "pos.approve", "orders.view", "reports.view",
+        "expenses.view", "cash.view",
+    }
+
+
 def role_required(*allowed_roles):
     """Decorator to enforce role-based access control (RBAC)."""
     def wrapper(fn):

@@ -16,10 +16,14 @@ class ExpenseCategory(SyncBaseModel):
 class Expense(SyncBaseModel):
     __tablename__ = "expenses"
 
-    category_id = Column(String(36), ForeignKey("expense_categories.id"), nullable=False, index=True)
+    category_id = Column(String(36), ForeignKey("expense_categories.id"), nullable=True, index=True)
+    name = Column(String(150), nullable=True)
+    expense_type = Column(String(20), default="UMUM", nullable=False)
+    fund = Column(String(10), default="CASH", nullable=False)
     amount = Column(Numeric(15, 2), nullable=False)
     notes = Column(Text, nullable=True)
     receipt_image_url = Column(String(255), nullable=True)
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
     expense_date = Column(DateTime, default=get_utc_now, nullable=False)
     shift_id = Column(String(36), ForeignKey("cash_shifts.id"), nullable=True, index=True)
 
@@ -39,6 +43,8 @@ class CashShift(SyncBaseModel):
     ending_cash_actual = Column(Numeric(15, 2), default=0.00, nullable=False)
     cash_difference = Column(Numeric(15, 2), default=0.00, nullable=False)  # actual - expected
     status = Column(String(20), default="OPEN", nullable=False)  # OPEN, CLOSED
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
+    close_idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
 
     user = relationship("app.auth.models.User")
     movements = relationship("CashMovement", back_populates="shift", cascade="all, delete-orphan")
@@ -52,6 +58,28 @@ class CashMovement(SyncBaseModel):
     type = Column(String(20), nullable=False)  # CASH_IN, CASH_OUT
     amount = Column(Numeric(15, 2), nullable=False)
     notes = Column(Text, nullable=True)
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
 
     shift = relationship("CashShift", back_populates="movements")
+
+
+class FundTransfer(SyncBaseModel):
+    __tablename__ = "fund_transfers"
+
+    transfer_date = Column(DateTime, default=get_utc_now, nullable=False)
+    from_fund = Column(String(10), nullable=False)
+    to_fund = Column(String(10), nullable=False)
+    amount = Column(Numeric(15, 2), nullable=False)
+    notes = Column(Text, nullable=True)
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
+
+
+class FundAddition(SyncBaseModel):
+    __tablename__ = "fund_additions"
+
+    addition_date = Column(DateTime, default=get_utc_now, nullable=False)
+    fund = Column(String(10), nullable=False)
+    amount = Column(Numeric(15, 2), nullable=False)
+    notes = Column(Text, nullable=True)
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
 

@@ -17,12 +17,35 @@ class User(SyncBaseModel):
     devices = relationship("Device", back_populates="user", cascade="all, delete-orphan")
 
 
+class Role(SyncBaseModel):
+    __tablename__ = "roles"
+
+    name = Column(String(50), unique=True, nullable=False)
+    is_builtin = Column(Boolean, default=False, nullable=False)
+
+
+class Permission(SyncBaseModel):
+    __tablename__ = "permissions"
+
+    page = Column(String(50), nullable=False)
+    action = Column(String(20), nullable=False)
+    code = Column(String(100), unique=True, nullable=False)
+
+
+class UserPermission(SyncBaseModel):
+    __tablename__ = "user_permissions"
+
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    permission_id = Column(String(36), ForeignKey("permissions.id"), nullable=False, index=True)
+
+
 class Device(SyncBaseModel):
     __tablename__ = "devices"
 
     user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
     device_id = Column(String(64), nullable=False, index=True)
     device_name = Column(String(100), nullable=True)
+    fcm_token = Column(String(4096), nullable=True)
     is_revoked = Column(Boolean, default=False, nullable=False)
     last_login_at = Column(DateTime, default=get_utc_now)
 

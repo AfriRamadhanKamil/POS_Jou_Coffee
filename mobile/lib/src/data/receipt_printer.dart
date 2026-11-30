@@ -11,6 +11,10 @@ class ReceiptPrinter {
     required String orderNumber,
     required List<CartLine> items,
     required double total,
+    String? customerName,
+    String? orderType,
+    String? paymentMethod,
+    double discount = 0,
   }) async {
     if (!await PrintBluetoothThermal.isPermissionBluetoothGranted) {
       throw Exception('Izin Bluetooth belum diberikan pada perangkat.');
@@ -64,6 +68,10 @@ class ReceiptPrinter {
         ),
         ...generator.hr(),
         ...generator.text('No: $orderNumber'),
+        if (customerName != null && customerName.isNotEmpty)
+          ...generator.text('Pelanggan: $customerName'),
+        if (orderType != null) ...generator.text('Tipe: $orderType'),
+        if (paymentMethod != null) ...generator.text('Metode: $paymentMethod'),
         ...generator.text(
           DateFormat('dd/MM/yyyy HH:mm').format(
             DateTime.now().toUtc().add(const Duration(hours: 7)),
@@ -72,7 +80,7 @@ class ReceiptPrinter {
         ...generator.hr(),
         for (final item in items) ...[
           ...generator.text(
-            '${item.quantity}x ${item.menu.name}'
+            '${item.quantity}x ${item.menu.name} [${item.temperatureType == 'HOT' ? 'Hot' : 'Iced'}]'
             '${item.variant == null ? '' : ' (${item.variant!.name})'}',
           ),
           for (final modifier in item.modifiers)
@@ -80,6 +88,7 @@ class ReceiptPrinter {
           ...generator.text(_rupiah(item.unitPrice * item.quantity)),
         ],
         ...generator.hr(),
+        if (discount > 0) ...generator.text('DISKON  -${_rupiah(discount)}'),
         ...generator.text(
           'TOTAL  ${_rupiah(total)}',
           styles: const PosStyles(bold: true, height: PosTextSize.size2),

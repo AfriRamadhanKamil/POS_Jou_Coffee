@@ -14,6 +14,7 @@ import '../features/reports/reports_screen.dart';
 import '../data/api/api_client.dart';
 import '../data/realtime_service.dart';
 import 'providers.dart';
+import 'session_controller.dart';
 import 'state_providers.dart';
 
 final backgroundSyncSetupErrorProvider = Provider<String?>((ref) => null);
@@ -77,6 +78,19 @@ class JouCoffeeApp extends ConsumerStatefulWidget {
 }
 
 class _JouCoffeeAppState extends ConsumerState<JouCoffeeApp> {
+  static const Color _brandDark = Color(0xff8b4513);
+  static const Color _accentPeach = Color(0xffffdcc8);
+  static const Color _background = Color(0xfff2efea);
+  static const Color _surface = Color(0xffffffff);
+  static const Color _border = Color(0xffe6dfd6);
+  static const Color _menuName = Color(0xff7c4a22);
+  static const Color _textMain = Color(0xff1f1c17);
+  static const Color _textMuted = Color(0xff9b908e);
+  static const Color _price = Color(0xffa8552b);
+  static const Color _dangerText = Color(0xffb3261e);
+  static const Color _navigationBackground = Color(0xfffce9e2);
+  static const Color _navigationIndicator = Color(0xfff6e3c2);
+
   @override
   void initState() {
     super.initState();
@@ -87,8 +101,24 @@ class _JouCoffeeAppState extends ConsumerState<JouCoffeeApp> {
   Widget build(BuildContext context) {
     final auth = ref.watch(authControllerProvider);
     final scheme = ColorScheme.fromSeed(
-      seedColor: const Color(0xff31513e),
-      surface: const Color(0xfff7f7f4),
+      seedColor: _brandDark,
+      brightness: Brightness.light,
+      primary: _brandDark,
+      secondary: _accentPeach,
+      tertiary: _price,
+      surface: _surface,
+      error: _dangerText,
+    ).copyWith(
+      onPrimary: Colors.white,
+      onSecondary: _menuName,
+      onSurface: _textMain,
+      onSurfaceVariant: _textMuted,
+      primaryContainer: _accentPeach,
+      onPrimaryContainer: _menuName,
+      secondaryContainer: _accentPeach,
+      onSecondaryContainer: _menuName,
+      outline: _border,
+      outlineVariant: _border,
     );
     if (!auth.ready) {
       return MaterialApp(
@@ -102,18 +132,142 @@ class _JouCoffeeAppState extends ConsumerState<JouCoffeeApp> {
       theme: ThemeData(
         colorScheme: scheme,
         useMaterial3: true,
-        scaffoldBackgroundColor: const Color(0xfff7f7f4),
-        appBarTheme: const AppBarTheme(
-          backgroundColor: Color(0xfff7f7f4),
+        scaffoldBackgroundColor: _background,
+        textTheme: const TextTheme(
+          headlineSmall: TextStyle(
+            color: _textMain,
+            fontSize: 24,
+            fontWeight: FontWeight.w700,
+          ),
+          titleLarge: TextStyle(
+            color: _menuName,
+            fontSize: 24,
+            fontWeight: FontWeight.w700,
+          ),
+          titleMedium: TextStyle(
+            color: _textMain,
+            fontSize: 20,
+            fontWeight: FontWeight.w700,
+          ),
+          bodyLarge: TextStyle(color: _textMain, fontSize: 15),
+          bodyMedium: TextStyle(color: _textMain, fontSize: 15),
+          bodySmall: TextStyle(color: _textMuted, fontSize: 13),
+          labelLarge: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+        ),
+        cardTheme: CardThemeData(
+          color: _surface,
+          margin: EdgeInsets.zero,
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: const BorderSide(color: _border),
+          ),
+        ),
+        dialogTheme: DialogThemeData(
+          backgroundColor: _surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+        ),
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            backgroundColor: _brandDark,
+            foregroundColor: Colors.white,
+            minimumSize: const Size(48, 48),
+            textStyle: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+            ),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+        ),
+        outlinedButtonTheme: OutlinedButtonThemeData(
+          style: OutlinedButton.styleFrom(
+            foregroundColor: _brandDark,
+            side: const BorderSide(color: _border),
+            minimumSize: const Size(48, 48),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+        ),
+        chipTheme: ChipThemeData(
+          backgroundColor: _surface,
+          selectedColor: _accentPeach,
+          side: const BorderSide(color: _border),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+          labelStyle: const TextStyle(color: _textMain),
+          secondaryLabelStyle: const TextStyle(
+            color: _menuName,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        textButtonTheme: TextButtonThemeData(
+          style: TextButton.styleFrom(foregroundColor: _brandDark),
+        ),
+        iconButtonTheme: IconButtonThemeData(
+          style: IconButton.styleFrom(foregroundColor: _brandDark),
+        ),
+        navigationRailTheme: const NavigationRailThemeData(
+          selectedIconTheme: IconThemeData(color: _brandDark),
+          selectedLabelTextStyle: TextStyle(
+            color: _brandDark,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        navigationBarTheme: NavigationBarThemeData(
+          backgroundColor: _navigationBackground,
           surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          indicatorColor: _navigationIndicator,
+          iconTheme: WidgetStateProperty.resolveWith((states) {
+            return IconThemeData(
+              color: states.contains(WidgetState.selected)
+                  ? _brandDark
+                  : _textMuted,
+            );
+          }),
+          labelTextStyle: WidgetStateProperty.resolveWith((states) {
+            return TextStyle(
+              color: states.contains(WidgetState.selected)
+                  ? _textMain
+                  : _textMuted,
+              fontWeight: states.contains(WidgetState.selected)
+                  ? FontWeight.w700
+                  : FontWeight.w400,
+            );
+          }),
+        ),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: _background,
+          surfaceTintColor: Colors.transparent,
+          foregroundColor: _textMain,
         ),
         inputDecorationTheme: InputDecorationTheme(
           filled: true,
-          fillColor: Colors.white,
+          fillColor: _surface,
           border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: BorderSide.none,
+            borderRadius: BorderRadius.circular(16),
+            borderSide: const BorderSide(color: _border),
           ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(16),
+            borderSide: const BorderSide(color: _border),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(16),
+            borderSide: const BorderSide(color: _brandDark, width: 2),
+          ),
+          labelStyle: const TextStyle(
+            color: _textMain,
+            fontSize: 15,
+            fontWeight: FontWeight.w600,
+          ),
+          hintStyle: const TextStyle(color: _textMuted, fontSize: 15),
         ),
       ),
       routerConfig: ref.watch(appRouterProvider),
@@ -136,14 +290,42 @@ class _AppShellState extends ConsumerState<AppShell>
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   StreamSubscription<RealtimeEvent>? _realtimeSubscription;
   RealtimeService? _realtimeService;
+  ProviderSubscription<AppSession?>? _sessionSubscription;
+  Timer? _realtimeRefreshTimer;
   bool _realtimeConnected = false;
+  bool _isSyncing = false;
 
   static const _allDestinations = [
-    _Destination('POS', '/pos', Icons.point_of_sale_outlined),
-    _Destination('Pesanan', '/orders', Icons.receipt_long_outlined),
-    _Destination('Laporan', '/reports', Icons.bar_chart_outlined),
-    _Destination('Kelola', '/management', Icons.inventory_2_outlined),
-    _Destination('Akun', '/account', Icons.account_circle_outlined),
+    _Destination(
+      'POS',
+      '/pos',
+      Icons.point_of_sale_outlined,
+      Icons.point_of_sale,
+    ),
+    _Destination(
+      'Pesanan',
+      '/orders',
+      Icons.receipt_long_outlined,
+      Icons.receipt_long,
+    ),
+    _Destination(
+      'Laporan',
+      '/reports',
+      Icons.bar_chart_outlined,
+      Icons.bar_chart,
+    ),
+    _Destination(
+      'Kelola',
+      '/management',
+      Icons.inventory_2_outlined,
+      Icons.inventory_2,
+    ),
+    _Destination(
+      'Akun',
+      '/account',
+      Icons.account_circle_outlined,
+      Icons.account_circle,
+    ),
   ];
 
   @override
@@ -157,19 +339,44 @@ class _AppShellState extends ConsumerState<AppShell>
         unawaited(_syncPendingOrders(showResult: false));
       }
     });
+    _sessionSubscription = ref.listenManual(
+      authControllerProvider.select((state) => state.session),
+      (previous, next) {
+        final token = next?.accessToken;
+        if (token != null && token.isNotEmpty) {
+          _realtimeService?.updateAccessToken(token);
+        }
+      },
+    );
     Future.microtask(_connectRealtime);
     Future.microtask(() => _syncPendingOrders(showResult: false));
+    _realtimeRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!mounted) return;
+      if (_realtimeConnected) return;
+      final connected =
+          ref.read(connectivityStatusProvider).asData?.value ?? false;
+      if (!connected) return;
+      _invalidateRealtimeData();
+    });
   }
 
   void _connectRealtime() {
+    final session = ref.read(authControllerProvider).session;
+    if (session == null || session.isOffline) return;
     final baseUrl = ref.read(apiClientProvider).dio.options.baseUrl;
     final uri = Uri.parse(baseUrl);
-    final service = RealtimeService('${uri.scheme}://${uri.authority}');
+    final service = RealtimeService(
+      '${uri.scheme}://${uri.authority}',
+      accessToken: session.accessToken,
+    );
     _realtimeService = service;
     _realtimeSubscription = service.events.listen((event) {
       if (!mounted) return;
       if (event.name == 'connection' || event.name == 'connection_error') {
         setState(() => _realtimeConnected = event.connected ?? false);
+        if (event.connected == true) {
+          _invalidateRealtimeData();
+        }
       }
       if (event.name == 'qr_order_pending') {
         ref.invalidate(pendingQrOrdersProvider);
@@ -178,6 +385,14 @@ class _AppShellState extends ConsumerState<AppShell>
             content: Text('Ada pesanan QR baru menunggu persetujuan.'),
           ),
         );
+      }
+      if (event.name == 'order_created' ||
+          event.name == 'order_status_updated' ||
+          event.name == 'order_approved' ||
+          event.name == 'order_rejected' ||
+          event.name == 'order_voided' ||
+          event.name == 'data_changed') {
+        _invalidateRealtimeData();
       }
       if (event.name == 'qris_payment_received') {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -196,9 +411,11 @@ class _AppShellState extends ConsumerState<AppShell>
 
   @override
   void dispose() {
+    _realtimeRefreshTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _connectivitySubscription?.cancel();
     _realtimeSubscription?.cancel();
+    _sessionSubscription?.close();
     _realtimeService?.dispose();
     super.dispose();
   }
@@ -211,6 +428,8 @@ class _AppShellState extends ConsumerState<AppShell>
   }
 
   Future<void> _syncPendingOrders({required bool showResult}) async {
+    if (_isSyncing) return;
+    if (mounted) setState(() => _isSyncing = true);
     try {
       final count = await ref.read(posRepositoryProvider).syncPendingOrders();
       ref.invalidate(pendingOrdersProvider);
@@ -234,7 +453,18 @@ class _AppShellState extends ConsumerState<AppShell>
           ),
         );
       }
+    } finally {
+      if (mounted) setState(() => _isSyncing = false);
     }
+  }
+
+  void _invalidateRealtimeData() {
+    ref.invalidate(posCatalogProvider);
+    ref.invalidate(pendingOrdersProvider);
+    ref.invalidate(pendingQrOrdersProvider);
+    ref.invalidate(reportDataProvider);
+    ref.invalidate(expenseReportProvider);
+    ref.invalidate(accountDataProvider);
   }
 
   @override
@@ -251,66 +481,103 @@ class _AppShellState extends ConsumerState<AppShell>
     );
     if (selectedIndex < 0) selectedIndex = 0;
     final pending = ref.watch(pendingOrdersProvider).asData?.value ?? const [];
+    final pendingQrCount =
+        ref.watch(pendingQrOrdersProvider).asData?.value.length ?? 0;
     final hasNetwork = ref.watch(connectivityStatusProvider).asData?.value;
     final backgroundSyncError = ref.watch(backgroundSyncSetupErrorProvider);
+    final isCompact = MediaQuery.sizeOf(context).width < 820;
 
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 20,
         title: Row(
           children: [
-            const Icon(Icons.coffee, color: Color(0xff31513e)),
+            Icon(Icons.coffee, color: Theme.of(context).colorScheme.primary),
             const SizedBox(width: 9),
-            const Text(
-              'Jou Coffee',
-              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18),
-            ),
-            const SizedBox(width: 12),
-            if (pending.isNotEmpty)
-              Chip(
-                avatar: const Icon(Icons.sync, size: 16),
-                label: Text('${pending.length} menunggu'),
-                visualDensity: VisualDensity.compact,
-                side: BorderSide.none,
+            Expanded(
+              child: Text(
+                'Jou Coffee',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurface,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 18,
+                ),
               ),
-            const SizedBox(width: 8),
-            if (backgroundSyncError != null)
+            ),
+            if (!isCompact) ...[
+              const SizedBox(width: 12),
+              if (pending.isNotEmpty)
+                Chip(
+                  avatar: const Icon(Icons.sync, size: 16),
+                  label: Text('${pending.length} menunggu'),
+                  visualDensity: VisualDensity.compact,
+                  side: BorderSide.none,
+                ),
+              const SizedBox(width: 8),
+              if (backgroundSyncError != null)
+                Tooltip(
+                  message: backgroundSyncError,
+                  child: const Icon(Icons.warning_amber, color: Colors.orange),
+                ),
               Tooltip(
-                message: backgroundSyncError,
-                child: const Icon(Icons.warning_amber, color: Colors.orange),
+                message: hasNetwork == false
+                    ? 'Perangkat tidak terhubung ke jaringan'
+                    : hasNetwork == true
+                    ? 'Perangkat terhubung ke jaringan'
+                    : 'Memeriksa koneksi jaringan',
+                child: Icon(
+                  hasNetwork == false ? Icons.wifi_off : Icons.wifi,
+                  size: 17,
+                  color: hasNetwork == true ? Colors.green : Colors.grey,
+                ),
               ),
-            Tooltip(
-              message: hasNetwork == false
-                  ? 'Perangkat tidak terhubung ke jaringan'
-                  : hasNetwork == true
-                  ? 'Perangkat terhubung ke jaringan'
-                  : 'Memeriksa koneksi jaringan',
-              child: Icon(
-                hasNetwork == false ? Icons.wifi_off : Icons.wifi,
-                size: 17,
-                color: hasNetwork == true ? Colors.green : Colors.grey,
+              const SizedBox(width: 8),
+              Tooltip(
+                message: _realtimeConnected
+                    ? 'Pembaruan realtime aktif'
+                    : 'Pembaruan realtime tidak aktif',
+                child: Icon(
+                  Icons.sync,
+                  size: 17,
+                  color: _realtimeConnected ? Colors.green : Colors.grey,
+                ),
               ),
-            ),
-            const SizedBox(width: 8),
-            Tooltip(
-              message: _realtimeConnected
-                  ? 'Pembaruan realtime aktif'
-                  : 'Pembaruan realtime tidak aktif',
-              child: Icon(
-                Icons.sync,
-                size: 17,
-                color: _realtimeConnected ? Colors.green : Colors.grey,
-              ),
-            ),
+            ],
           ],
         ),
         actions: [
+          if (backgroundSyncError != null)
+            Tooltip(
+              message: backgroundSyncError,
+              child: const Icon(Icons.warning_amber, color: Colors.orange),
+            ),
           IconButton(
             tooltip: 'Sinkronkan pesanan tertunda',
-            onPressed: () => _syncPendingOrders(showResult: true),
-            icon: const Icon(Icons.sync),
+            onPressed: _isSyncing
+                ? null
+                : () => _syncPendingOrders(showResult: true),
+            icon: Badge(
+              isLabelVisible: pending.isNotEmpty,
+              label: Text('${pending.length}'),
+              child: _isSyncing
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      hasNetwork == false
+                          ? Icons.sync_disabled
+                          : Icons.sync,
+                      color: hasNetwork == false
+                          ? Theme.of(context).colorScheme.onSurfaceVariant
+                          : Theme.of(context).colorScheme.primary,
+                    ),
+            ),
           ),
-          if (auth.session != null)
+          if (!isCompact && auth.session != null)
             Padding(
               padding: const EdgeInsets.only(right: 16),
               child: Center(
@@ -335,7 +602,19 @@ class _AppShellState extends ConsumerState<AppShell>
                   destinations: [
                     for (final item in destinations)
                       NavigationRailDestination(
-                        icon: Icon(item.icon),
+                        icon: item.path == '/orders' && pendingQrCount > 0
+                            ? Badge(
+                                label: Text('$pendingQrCount'),
+                                child: Icon(item.icon),
+                              )
+                            : Icon(item.icon),
+                        selectedIcon:
+                            item.path == '/orders' && pendingQrCount > 0
+                            ? Badge(
+                                label: Text('$pendingQrCount'),
+                                child: Icon(item.selectedIcon),
+                              )
+                            : Icon(item.selectedIcon),
                         label: Text(item.label),
                       ),
                   ],
@@ -356,7 +635,19 @@ class _AppShellState extends ConsumerState<AppShell>
               destinations: [
                 for (final item in destinations)
                   NavigationDestination(
-                    icon: Icon(item.icon),
+                    icon: item.path == '/orders' && pendingQrCount > 0
+                        ? Badge(
+                            label: Text('$pendingQrCount'),
+                            child: Icon(item.icon),
+                          )
+                        : Icon(item.icon),
+                    selectedIcon:
+                        item.path == '/orders' && pendingQrCount > 0
+                        ? Badge(
+                            label: Text('$pendingQrCount'),
+                            child: Icon(item.selectedIcon),
+                          )
+                        : Icon(item.selectedIcon),
                     label: item.label,
                   ),
               ],
@@ -367,9 +658,10 @@ class _AppShellState extends ConsumerState<AppShell>
 }
 
 class _Destination {
-  const _Destination(this.label, this.path, this.icon);
+  const _Destination(this.label, this.path, this.icon, this.selectedIcon);
 
   final String label;
   final String path;
   final IconData icon;
+  final IconData selectedIcon;
 }

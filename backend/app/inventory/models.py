@@ -25,11 +25,37 @@ class Ingredient(SyncBaseModel):
     balance = relationship("StockBalance", back_populates="ingredient", uselist=False)
 
 
+class IngredientPackage(SyncBaseModel):
+    __tablename__ = "ingredient_packages"
+
+    ingredient_id = Column(String(36), ForeignKey("ingredients.id"), nullable=False, index=True)
+    package_name = Column(String(150), nullable=False)
+    package_size = Column(Numeric(15, 4), nullable=False)
+    unit_symbol = Column(String(20), nullable=False)
+    package_price = Column(Numeric(15, 2), nullable=False)
+    unit_price = Column(Numeric(15, 4), nullable=False)
+    pushed_to_stock = Column(Boolean, default=False, nullable=False)
+
+
+class StockAddition(SyncBaseModel):
+    __tablename__ = "stock_additions"
+
+    ingredient_id = Column(String(36), ForeignKey("ingredients.id"), nullable=False, index=True)
+    package_id = Column(String(36), ForeignKey("ingredient_packages.id"), nullable=True, index=True)
+    package_name = Column(String(150), nullable=False)
+    package_size = Column(Numeric(15, 4), nullable=False)
+    unit_symbol = Column(String(20), nullable=False)
+    package_price = Column(Numeric(15, 2), nullable=False)
+    unit_price = Column(Numeric(15, 4), nullable=False)
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
+
+
 class Recipe(SyncBaseModel):
     __tablename__ = "recipes"
 
     menu_id = Column(String(36), ForeignKey("menus.id"), nullable=False, index=True)
     variant_id = Column(String(36), ForeignKey("menu_variants.id"), nullable=True, index=True)
+    temperature_type = Column(String(20), default="UMUM", nullable=False)
     notes = Column(Text, nullable=True)
 
     menu = relationship("app.catalog.models.Menu", back_populates="recipes")
@@ -59,6 +85,7 @@ class StockMovement(SyncBaseModel):
     reference_type = Column(String(50), nullable=True)  # ORDER, PURCHASE, OPNAME, MANUAL
     reference_id = Column(String(36), nullable=True, index=True)
     notes = Column(Text, nullable=True)
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
 
     ingredient = relationship("Ingredient", back_populates="movements")
 
@@ -81,6 +108,7 @@ class Purchase(SyncBaseModel):
     total_amount = Column(Numeric(15, 2), default=0.00, nullable=False)
     purchase_date = Column(DateTime, default=get_utc_now, nullable=False)
     notes = Column(Text, nullable=True)
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
 
     items = relationship("PurchaseItem", back_populates="purchase", cascade="all, delete-orphan")
 
@@ -104,6 +132,7 @@ class StockOpname(SyncBaseModel):
     opname_no = Column(String(50), unique=True, nullable=False)
     status = Column(String(20), default="COMPLETED", nullable=False)
     notes = Column(Text, nullable=True)
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
 
     items = relationship("StockOpnameItem", back_populates="opname", cascade="all, delete-orphan")
 

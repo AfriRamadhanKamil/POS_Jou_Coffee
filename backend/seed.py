@@ -2,7 +2,7 @@ from decimal import Decimal
 from app import create_app
 from app.extensions import db
 from app.common.auth import hash_password, ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_KASIR
-from app.auth.models import User
+from app.auth.models import User, Role, Permission, UserPermission
 from app.catalog.models import Category, Menu, MenuVariant, SalesChannel, ModifierGroup, Modifier
 from app.inventory.models import Unit, Ingredient, Recipe, RecipeItem, StockBalance
 from app.finance.models import ExpenseCategory
@@ -15,6 +15,28 @@ def seed_database():
     with app.app_context():
         print("Creating all tables if not exist...")
         db.create_all()
+
+        # PRD v3 built-in roles and permissions
+        from app.common.auth import ALL_ROLES
+        for role_name in ALL_ROLES:
+            if not Role.query_active().filter_by(name=role_name).first():
+                db.session.add(Role(
+                    name=role_name,
+                    is_builtin=True,
+                ))
+
+        permission_specs = [
+            ("pos", "view"), ("pos", "approve"),
+            ("orders", "view"), ("orders", "edit"), ("orders", "delete"),
+            ("reports", "view"), ("expenses", "view"), ("expenses", "manage"),
+            ("cash", "view"), ("cash", "manage"),
+            ("management", "view"), ("menu", "manage"), ("inventory", "manage"),
+            ("channel", "manage"), ("table", "manage"), ("account", "manage"),
+        ]
+        for page, action in permission_specs:
+            code = f"{page}.{action}"
+            if not Permission.query_active().filter_by(code=code).first():
+                db.session.add(Permission(page=page, action=action, code=code))
 
         # Seed Users
         if not User.query.filter_by(username="superadmin").first():
@@ -167,7 +189,7 @@ def seed_database():
                 db.session.add(tbl)
 
         db.session.commit()
-        print("✅ Database seeding completed successfully!")
+        print("Database seeding completed successfully!")
 
 
 if __name__ == "__main__":
