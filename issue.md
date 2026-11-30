@@ -1,305 +1,443 @@
-# 📋 Master Development Plan — POS Jou Coffee
+# Issue: Pembaruan UI/UX & Fitur POS Jou Coffee – PRD v3.0
 
-> Dokumen perencanaan implementasi menyeluruh (End-to-End) sistem POS Jou Coffee berdasarkan **PRD Versi 2.0**.
-> **Target Pengguna Dokumen:** Programmer Junior / Model AI untuk implementasi mandiri per fase.
-> **Karakter Dokumen:** **High-Level** (fokus pada arsitektur, apa yang dibangun, batasan aturan bisnis, dan tolok ukur selesai; tanpa potongan kode sintaksis).
-
----
-
-## 1. Ringkasan Sistem & Arsitektur
-
-Jou Coffee POS adalah sistem kasir terpadu untuk **satu outlet** kopi yang mengusung prinsip **offline-first**: kasir tetap bisa melayani transaksi secara cepat tanpa koneksi internet, dan seluruh data otomatis tersinkronisasi ke server pusat saat online.
-
-### Komponen Arsitektur:
-- **Aplikasi Kasir (Mobile):** Aplikasi kasir berbasis Flutter untuk perangkat Android (HP dan Tablet, mendukung orientasi Portrait dan Landscape).
-- **Database Lokal:** SQLite di perangkat kasir untuk memastikan seluruh operasi transaksi tersimpan lokal tanpa jeda loading server.
-- **Backend Service:** REST API berbasis Flask dengan database server MySQL 8.
-- **Realtime & Notifikasi:** WebSocket untuk komunikasi instan antar-perangkat kasir saat aplikasi aktif, dan FCM (Firebase Cloud Messaging) untuk notifikasi background.
-- **QR Menu Pelanggan:** Halaman web mandiri (PWA ringan) tanpa login dan tanpa instalasi aplikasi untuk pemesanan langsung dari meja.
-- **Payment Gateway:** Integrasi pihak ketiga untuk penerbitan tagihan QRIS dinamis dan notifikasi pelunasan otomatis via webhook.
+> **Tujuan Dokumen:**
+> Dokumen ini berisi perencanaan tingkat tinggi untuk implementasi fitur-fitur baru dan pembaruan tampilan aplikasi POS Jou Coffee (Flutter). Dokumen ini ditujukan bagi programmer junior atau model AI yang akan mengerjakan implementasinya.
+>
+> **Stack:** Flutter (mobile – Android/tablet), Backend Flask, Database MySQL (online) + SQLite (offline).
+>
+> **Branch aktif:** `edit_frontend`
 
 ---
 
-## 2. Aturan Mutlak (Guardrails yang Wajib Dipatuhi)
+## Daftar Fitur yang Harus Dikerjakan
 
-1. **Offline-First:** Semua aksi kasir (katalog, transaksi, bayar, shift kas) wajib masuk ke database lokal terlebih dahulu. Layar tidak boleh menunggu respons jaringan server.
-2. **ID dari Perangkat (UUID):** Semua ID data dibuat di aplikasi menggunakan format UUID agar tidak terjadi bentrok data saat sinkronisasi multi-perangkat.
-3. **Nomor Struk Standar:** Format nomor struk: `JOU-{KODE_DEVICE}-{YYYYMMDD}-{NOMOR_URUT}` (Contoh: `JOU-K01-20261116-0001`).
-4. **Sinkronisasi Idempoten:** Pengiriman ulang batch data yang sama tidak boleh menimbulkan duplikasi data di database server.
-5. **Data Transaksi Append-Only:** Transaksi tidak pernah dihapus fisik. Pembatalan/koreksi dilakukan melalui transaksi void/refund baru. Master data menggunakan soft delete.
-6. **Resolusi Konflik:** Master data: server menang. Jika dua perangkat memproses pesanan yang sama: pesanan yang pertama tiba di server menang, perangkat lain menerima pemberitahuan pembaruan.
-7. **Stok Berbasis Ledger:** Perubahan stok dicatat sebagai riwayat pergerakan (masuk/keluar), bukan menimpa angka saldo secara langsung. Stok diperbolehkan minus sementara jika terjadi penjualan offline paralel, dan ditandai untuk diaudit.
-8. **Validasi Hak Akses di Server:** Validasi role (RBAC) ditegakkan di backend melalui klaim token JWT. Menyembunyikan tombol di aplikasi saja tidak cukup. Saat offline, hak akses divalidasi dari cache lokal.
-9. **Presisi Keuangan & Format Waktu:** Nilai uang menggunakan format desimal presisi (bukan float) dalam Rupiah. Waktu internal disimpan dalam UTC dan ditampilkan dalam zona waktu WIB. Harga menu adalah harga final: **tanpa PPN dan tanpa service charge**.
-10. **Aksi Sensitif Butuh PIN Admin:** Tindakan sensitif (Void transaksi, Refund, Diskon khusus di atas batas) wajib meminta konfirmasi PIN Admin/Owner dan tercatat di audit log.
-11. **UX Kasir:** Antarmuka kasir menggunakan bahasa Indonesia, tombol berukuran besar, dan konfirmasi jelas untuk aksi kritis.
-
----
-
-## 3. Peran Pengguna & Hak Akses (RBAC)
-
-Sistem hanya memiliki **tiga role**:
-- **Kasir:** Operasional penjualan POS, approval pesanan QR, buka/tutup shift, kas masuk/keluar, tambah pengeluaran, dan melihat laporan penjualan (Kasir **dilarang melihat HPP dan laba kotor**). Hanya ada **1 akun Kasir** yang dapat digunakan di beberapa perangkat aktif sekaligus (maksimal perangkat dibatasi).
-- **Admin / Owner:** Seluruh akses kasir ditambah manajemen katalog menu, bahan baku, resep BOM, penyesuaian stok, manajemen meja/QR, kelola akun kasir, dan laporan laba lengkap.
-- **Super Admin:** Pengelola teknis sistem. Seluruh akses Admin ditambah kelola akun Admin, pengaturan sistem outlet, audit log, dan pencabutan hak perangkat.
+1. [Halaman POS – Tambah Nama Pelanggan & Sinkronisasi](#1-halaman-pos)
+2. [Halaman Laporan – Restrukturisasi 4 Tab](#2-halaman-laporan-4-tab)
+   - 2.1 Laporan Penjualan
+   - 2.2 Laporan Pengeluaran
+   - 2.3 Summary Kas
+   - 2.4 Summary Penjualan
+3. [Halaman Kelola – 7 Halaman Terpisah](#3-halaman-kelola-7-halaman-terpisah)
+   - 3.1 Manajemen Menu
+   - 3.2 Manajemen Bahan Baku
+   - 3.3 Manajemen Resep
+   - 3.4 Manajemen Stok
+   - 3.5 Meja dan QR
+   - 3.6 Manajemen Channel
+   - 3.7 Manajemen Akun
+4. [Aturan Hak Akses](#4-aturan-hak-akses)
+5. [Integrasi Backend & Database](#5-integrasi-backend--database)
+6. [Aturan Layout & Tampilan](#6-aturan-layout--tampilan)
 
 ---
 
-## 4. Rincian Perencanaan per Fase (Roadmap Implementasi)
+## 1. Halaman POS
 
-Pengerjaan wajib dilakukan secara berurutan. Jangan memulai fase berikutnya sebelum kriteria **"Selesai Bila"** pada fase aktif terpenuhi secara utuh.
+### Fitur yang Ditambah / Diperbarui
 
----
+#### 1.1 Nama Pelanggan pada Setiap Transaksi
+- Tambahkan input **Nama Pelanggan** di halaman POS, wajib diisi sebelum transaksi bisa diproses.
+- Nama pelanggan harus tersimpan di setiap data transaksi dan tampil di struk.
+- Nama pelanggan juga digunakan di laporan (Top 10 Pelanggan).
 
-### Issue #0: Fondasi Sistem & Kerangka Proyek (Fase 0)
-
-**Tujuan:** Menyiapkan struktur dasar aplikasi mobile dan backend API agar pengembangan fitur selanjutnya berjalan mulus tanpa pembongkaran arsitektur.
-
-**Cakupan Pekerjaan:**
-- **Backend:** Setup kerangka proyek modular berbasis blueprint, konfigurasi database MySQL, migrasi database berversi, dan standarisasi respons error JSON.
-- **Mobile Kasir:** Setup kerangka aplikasi Flutter, state management, routing deklaratif, dan skema database relasional lokal (SQLite).
-- **Desain UI Responsif:** Skema layout adaptif untuk HP Android (portrait) dan Tablet Android (landscape dua panel: katalog di kiri, keranjang transaksi di kanan).
-- **Protokol API:** Menetapkan format standar endpoint dengan prefiks `/api/v1` dan autentikasi token.
-
-**Selesai Bila:**
-- Kerangka backend API berhasil dijalankan dan merespons health-check.
-- Kerangka aplikasi mobile berhasil dibuild ke perangkat HP dan tablet Android, serta database lokal terinisialisasi dengan benar.
+#### 1.2 Sinkronisasi Tampilan POS dengan Modul Lain
+- **Stok:** Produk yang stok bahan bakunya habis harus tampil label **"Stok habis"** dan tidak bisa dipilih.
+- **Suhu (Tipe):** Setiap menu yang dipilih harus bisa dipilih tipe-nya: **Hot / Iced / Umum** (sesuai konfigurasi resep).
+- **Channel (Metode Pembayaran):** Metode pembayaran di POS (Cash/QRIS/lainnya) harus sinkron dengan data Channel yang dikonfigurasi di Kelola.
+- **Diskon:** POS harus mendukung input diskon per transaksi.
+- **Struk:** Struk yang dicetak harus memuat: Nama Pelanggan, Tipe Suhu per item, Metode Pembayaran, Diskon, dan Invoice.
 
 ---
 
-### Issue #1: Autentikasi, Hak Akses Role & Manajemen Perangkat (Fase 1)
+## 2. Halaman Laporan (4 Tab)
 
-**Tujuan:** Memastikan setiap pengguna masuk dengan hak akses yang tepat dan perangkat yang terdaftar resmi.
+> Halaman Laporan diakses oleh semua role. Kasir hanya bisa **melihat**, tidak bisa menghapus/edit.
 
-**Cakupan Pekerjaan:**
-- **Login Pengguna:** Login menggunakan username & password. Kasir disediakan opsi login cepat dengan PIN 6 digit.
-- **Token Akses:** Penerbitan access token berumur pendek (15 menit) dan refresh token untuk perpanjangan sesi.
-- **Registrasi Perangkat:** Perangkat kasir mencatatkan identitas unik (`device_id`) saat login pertama kali. Jumlah perangkat aktif dibatasi (default 3 perangkat). Admin/Super Admin dapat mencabut akses perangkat yang hilang atau rusak.
-- **Sesi Offline:** Kredensial dan hak akses role disimpan terenkripsi di perangkat untuk validasi login saat tidak ada internet. Batasi durasi sesi offline maksimal 7 hari; lewat dari batas tersebut wajib terhubung ke internet.
-- **Navigasi Dinamis:** Tampilan menu di aplikasi otomatis menyembunyikan modul yang tidak sesuai dengan role akun.
-- **Audit Log (P1):** Pencatatan riwayat aksi sensitif pengguna.
-
-**Selesai Bila:**
-- Akun kasir dan admin login dengan benar sesuai kredensialnya.
-- Saat koneksi internet dimatikan, login tetap berfungsi normal melalui cache lokal.
-- Menu khusus Admin tidak dapat diakses oleh Kasir.
-- Perangkat yang dicabut izinnya oleh Admin otomatis ditolak saat login maupun sinkronisasi.
+Struktur halaman Laporan terdiri dari **4 tab navigasi** di dalam satu halaman:
 
 ---
 
-### Issue #2: Master Menu & Katalog Penjualan (Fase 2)
+### 2.1 Tab 1 – Laporan Penjualan *(Tab Utama / Default)*
 
-**Tujuan:** Admin dapat mengelola menu yang akan dijual, dan katalog menu tersedia untuk operasional kasir.
+**Filter yang Tersedia:**
+- Filter Tanggal & Jam: pilihan per hari, per minggu (pilih rentang tanggal dalam minggu), per bulan
+- Filter Metode Pembayaran (Cash / QRIS / semua)
+- Filter Tipe Suhu (Hot / Iced / semua)
+- Tombol **Reset Penjualan** *(hanya Admin/Superadmin)*
 
-**Cakupan Pekerjaan:**
-- **Katalog Menu:** Pengelolaan kategori menu, item menu, foto, harga dasar, dan status ketersediaan.
-- **Varian & Modifier:** Penambahan opsi ukuran, tingkat es, gula, dan topping dengan penambahan harga masing-masing.
-- **Channel Penjualan:** Konfigurasi channel penjualan (GoFood, GrabFood, ShopeeFood) beserta harga khusus per channel dan persentase komisi platform. Opsi penambahan channel baru (P1).
-- **Katalog POS:** Penyediaan data katalog siap saji yang efisien untuk dibaca layar kasir.
+**Kartu Ringkasan (Summary Cards):**
+- Total Transaksi
+- Total Pendapatan
+- Rata-rata/Hari
+- Penjualan Hot
+- Penjualan Iced
+- Per Metode: Total Cash & Total QRIS
 
-**Selesai Bila:**
-- Admin dapat menambah, mengubah, dan menonaktifkan menu beserta varian/modifier-nya.
-- Seluruh katalog menu tersimpan di server dan terbaca sempurna oleh akun Kasir.
+**Tabel Transaksi:**
 
----
+| Kolom | Keterangan |
+|---|---|
+| Tanggal | Tanggal transaksi |
+| Waktu | Jam transaksi |
+| Invoice | Nomor invoice |
+| Menu | Nama menu yang dibeli |
+| Qty | Jumlah item |
+| Harga | Harga satuan |
+| Total | Total bayar |
+| Diskon | Nominal diskon |
+| Tipe Suhu | Hot / Iced |
+| Metode | Cash / QRIS |
+| Aksi | Lihat detail, Cetak Ulang, Kirim ke WA |
 
-### Issue #3: Mesin Sinkronisasi Dua Arah & Indikator Status (Fase 3)
-
-**Tujuan:** Membangun mekanisme pertukaran data otomatis antara database lokal kasir dan server cloud tanpa mengganggu responsivitas antarmuka.
-
-**Cakupan Pekerjaan:**
-- **Antrean Lokal (Sync Outbox):** Setiap aksi kasir saat online maupun offline otomatis dicatat ke antrean perubahan lokal.
-- **Sinkronisasi Push (Upload):** Pengiriman batch data transaksi dari antrean lokal ke server cloud dengan validasi kunci idempotensi untuk mencegah duplikasi.
-- **Sinkronisasi Pull (Download):** Pengambilan pembaruan master data dari server menggunakan penanda versi server terkini (`server_version`).
-- **Pemicu Sinkronisasi:** Otomatis saat aplikasi dibuka, saat koneksi internet kembali pulih, sesaat setelah transaksi selesai, secara berkala di latar belakang, dan tombol manual.
-- **Indikator Status UI:** Menampilkan status jaringan secara transparan di layar kasir (Online, Offline, Sedang Menyinkronkan, atau Jumlah Data Menunggu Sync).
-- **Deteksi Selisih Waktu:** Server menandai data jika selisih waktu perangkat kasir lebih dari 5 menit terhadap waktu server.
-- **Retensi Data Lokal:** Perangkat hanya menyimpan riwayat transaksi 90 hari terakhir untuk menghemat penyimpanan; data historis lengkap tetap tersimpan di server.
-
-**Selesai Bila:**
-- Data master menu otomatis terunduh ke perangkat baru dan tetap dapat dibuka saat internet diputus.
-- Transaksi yang dilakukan berulang kali saat offline terunggah utuh ke server begitu internet aktif tanpa ada duplikasi atau data hilang.
-- Indikator jaringan di antarmuka kasir mencerminkan status riil secara tepat.
-
----
-
-### Issue #4: Layar POS Kasir, Transaksi Offline & Cetak Struk (Fase 4)
-
-**Tujuan:** Kasir dapat menjalankan transaksi penjualan secara cepat, akurat, dan mencetak bukti pembayaran dalam kondisi online maupun offline.
-
-**Cakupan Pekerjaan:**
-- **Antarmuka POS:** Katalog menu per kategori, pencarian cepat, pemilihan varian dan modifier, serta tanda "Habis" jika stok tidak tersedia.
-- **Tipe Pesanan:** Pilihan Dine In (input/pilih nomor meja) dan Take Away.
-- **Keranjang Pesanan:** Ubah jumlah pesanan, catatan khusus per item, serta diskon manual (nominal/persen) per item atau total nota. Diskon di atas batas yang ditentukan wajib meminta otorisasi PIN Admin.
-- **Metode Pembayaran:**
-  - *Tunai:* Kalkulasi uang diterima, tombol preset pecahan uang cepat, dan perhitungan uang kembalian.
-  - *QRIS Statis:* Tampilan kode QRIS statis outlet di layar kasir; kasir melakukan verifikasi dana masuk secara manual (dapat digunakan saat offline, tercatat di audit log).
-- **Simpan Pesanan (P1):** Fitur menahan (hold) pesanan yang belum dibayar untuk melayani antrean lain terlebih dahulu.
-- **Cetak Struk Thermal:** Integrasi printer Bluetooth thermal ESC/POS (ukuran kertas 58 mm dan 80 mm) untuk mencetak struk kasir, tiket dapur/bar, dan cetak ulang struk. Siapkan opsi bagikan struk digital (PDF/gambar) sebagai cadangan.
-- **Koreksi Transaksi (Void/Refund) (P1):** Pembatalan pesanan yang sudah selesai wajib meminta PIN Admin, dicatat sebagai transaksi pembalik, dan mengembalikan stok.
-- **Status Transaksi:** Pesanan POS langsung berstatus selesai/disetujui (APPROVED).
-
-**Selesai Bila:**
-- Transaksi dari pemilihan menu hingga selesai bayar tersimpan lokal dalam waktu < 1 detik saat offline.
-- Struk berhasil tercetak dengan tata letak rapi pada printer thermal Bluetooth 58 mm dan 80 mm.
-- Seluruh transaksi offline terunggah ke server tanpa selisih saat online kembali.
+**Kolom Aksi berdasarkan Role:**
+- **Hapus** – hanya Admin/Superadmin
+- **Edit** – hanya Admin/Superadmin
+- **Cetak Ulang** – semua role
+- **Kirim ke WA** – semua role
 
 ---
 
-### Issue #5: Manajemen Kas Laci, Shift & Pengeluaran Operasional (Fase 5)
+### 2.2 Tab 2 – Laporan Pengeluaran
 
-**Tujuan:** Mengontrol arus kas fisik di laci kasir secara disiplin dan mencatat biaya pengeluaran harian outlet.
+**Filter yang Tersedia:**
+- Tipe Pengeluaran: **Umum/Lainnya** atau **Bahan Baku**
+- Filter Tanggal & Jam (sama seperti tab 1)
+- Tombol **Reset Pengeluaran** *(hanya Admin/Superadmin)*
 
-**Cakupan Pekerjaan:**
-- **Buka Shift:** Kasir wajib menginput modal awal kas laci sebelum dapat melakukan transaksi penjualan.
-- **Kas Masuk & Keluar:** Pencatatan uang tunai non-penjualan (misalnya: penambahan uang receh kembalian atau penarikan kas untuk disetor).
-- **Tutup Shift:** Perhitungan otomatis saldo kas yang seharusnya ada di laci (Modal Awal + Penjualan Tunai + Kas Masuk − Kas Keluar − Pengeluaran Tunai). Kasir menginput kas fisik aktual, dan sistem menghitung selisih kas. Fitur cetak ringkasan shift ke printer struk.
-- **Rekonsiliasi Admin:** Admin dapat meninjau dan merekonsiliasi seluruh riwayat shift kasir.
-- **Pengeluaran Operasional:** Kasir dapat mencatat pengeluaran operasional (kategori biaya, nominal, catatan keterangan, dan foto bukti nota). Admin memiliki hak penuh mengelola pengeluaran.
-- **Kepatuhan Offline:** Seluruh alur shift dan pengeluaran berfungsi penuh saat offline dan tersinkronisasi otomatis saat online.
+**Form Tambah Pengeluaran** *(hanya Admin/Superadmin):*
+- Tanggal (jam otomatis dari perangkat)
+- Nama Pengeluaran
+- Jumlah (Rp)
+- Keterangan
+- Sumber Dana
+- Tombol: Batal / Simpan
 
-**Selesai Bila:**
-- Shift dapat dibuka dan ditutup dalam kondisi offline dengan perhitungan selisih kas yang akurat.
-- Pembayaran non-tunai (QRIS & Platform) tidak tercampur ke dalam saldo kas fisik laci kasir.
-- Pengeluaran yang diinput saat offline tersimpan lokal dan terunggah ke server tanpa kendala.
+**Kartu Ringkasan:**
+- Total Pengeluaran
 
----
+**Tabel Pengeluaran:**
 
-### Issue #6: Pesanan Online Platform, Laporan & Grafik Penjualan (Fase 6)
-
-**Tujuan:** Mengintegrasikan pencatatan pesanan dari platform delivery (GoFood, GrabFood, ShopeeFood) ke dalam satu laporan penjualan terpadu.
-
-**Cakupan Pekerjaan:**
-- **Mode Pesanan Online (Delivery Manual):** Kasir memilih channel pengiriman, memasukkan ID pesanan eksternal dari aplikasi merchant, dan memilih menu dengan harga otomatis sesuai channel.
-- **Perhitungan Bersih:** Sistem mencatat omzet kotor, persentase potongan komisi platform, dan omzet bersih yang diterima outlet. Pembayaran metode "Platform" tidak dimasukkan ke laci kas tunai.
-- **Pelacakan Status Pesanan Online (P1):** Status tahapan pesanan (Diterima, Diproses, Siap, Diambil Driver).
-- **Laporan Penjualan:** Rekapitulasi penjualan harian, mingguan, dan bulanan dengan filter berdasarkan tipe pesanan, channel penjualan, metode bayar, dan nama kasir.
-- **Laporan Laba Kotor (P1):** Menampilkan perolehan pendapatan dikurangi HPP (harga pokok penjualan dari resep). Modul ini **hanya dapat diakses oleh Admin/Owner dan Super Admin**.
-- **Grafik Penjualan:** Visualisasi grafik tren penjualan per jam dan per hari, menu terlaris, persentase channel, dan metode pembayaran.
-- **Ekspor & Mode Offline (P1):** Laporan penjualan dapat dilihat saat offline dari basis data lokal, serta dapat diekspor ke format PDF dan Excel.
-
-**Selesai Bila:**
-- Pesanan platform eksternal tercatat rapi dengan perhitungan komisi yang tepat.
-- Angka pada laporan penjualan mencocokkan seluruh transaksi POS dan pesanan online secara akurat.
-- Akun dengan role Kasir terbukti tidak dapat melihat rincian HPP maupun laba kotor.
+| Kolom | Keterangan |
+|---|---|
+| Tanggal | Tanggal pengeluaran |
+| Waktu | Jam pengeluaran |
+| Nama | Nama pengeluaran |
+| Username | Username yang login saat input |
+| Keterangan | Catatan tambahan |
+| Sumber | Sumber dana (Cash/QRIS/dll) |
+| Aksi | Hapus / Edit *(Admin/Superadmin)* |
 
 ---
 
-### Issue #7: Inventori: Bahan Baku, Resep & Manajemen Stok (Fase 7)
+### 2.3 Tab 3 – Summary Kas
 
-**Tujuan:** Mengontrol ketersediaan bahan baku, memotong stok secara otomatis berdasarkan resep setiap kali menu terjual, dan melacak selisih stok.
+**Filter & Ekspor:**
+- Filter Tanggal & Jam (sama seperti tab 1)
+- Tombol **Download PDF/CSV**
 
-**Cakupan Pekerjaan:**
-- **Master Bahan Baku:** Manajemen satuan ukur dan bahan mentah (satuan, ambang batas stok minimal, dan harga beli terakhir). Modul ini tersembunyi dari akun Kasir.
-- **Resep Produk (BOM):** Pemetaan setiap menu dan variannya ke daftar bahan baku beserta takaran kuantitasnya. Sistem menghitung estimasi HPP produk secara otomatis.
-- **Pencatatan Stok:** Pencatatan stok masuk dari pembelian bahan, penyesuaian stok, pencatatan bahan rusak/terbuang (waste), dan pencatatan stok opname berkala.
-- **Pemotongan Stok Otomatis:** Setiap transaksi penjualan yang disetujui (APPROVED) otomatis memotong stok bahan terkait sesuai komposisi resep. Jika transaksi di-void, stok otomatis dikembalikan melalui pencatatan pembalik.
-- **Indikator Habis di Layar Kasir:** Jika saldo stok bahan habis di sistem, menu terkait otomatis menampilkan label "Habis" di layar POS dan dapat dinonaktifkan (P1).
-- **Notifikasi Stok Menipis (P1):** Peringatan otomatis jika stok bahan berada di bawah batas minimum.
+**Kartu Ringkasan Keuangan:**
+- Total Penjualan
+- Total HPP (Harga Pokok Produksi)
+- Laba Kotor
+- Total Pengeluaran
+- Laba Bersih
+- Total Transaksi
 
-**Selesai Bila:**
-- Transaksi menu berhasil mengurangi stok bahan baku sesuai takaran resep yang ditentukan.
-- Dua perangkat yang melakukan transaksi penjualan offline secara bersamaan tidak saling menimpa saldo stok saat sinkronisasi (menggunakan model pergerakan ledger).
-- Stok opname menghasilkan pencatatan selisih dan penyesuaian saldo yang terdokumentasi rapi.
+**Form Pindah Dana:**
+- Tanggal, Dari Sumber, Ke Sumber, Jumlah (Rp), Keterangan
+- Tombol: Proses Pindah Dana
+- Riwayat Pindah Dana (tabel di bawah form)
 
----
+**Form Tambah Dana:**
+- Tanggal, Sumber Dana, Jumlah (Rp), Keterangan
+- Tombol: Proses Tambah Dana
+- Riwayat Tambah Dana (tabel di bawah form)
 
-### Issue #8: QR Menu Pemesanan Mandiri, Notifikasi & Approval Kasir (Fase 8)
+**Kas Per Metode Pembayaran:**
+- Total Cash
+- Total QRIS
 
-**Tujuan:** Pelanggan dapat memesan menu langsung dari meja menggunakan ponselnya sendiri, dan pesanan tunai masuk ke antrean kasir untuk disetujui.
+**Ringkasan Saldo:**
+- Total Saldo Keseluruhan
+- Total Fee Channel
+- HPP Efektif (HPP Produksi + Fee Channel)
 
-**Cakupan Pekerjaan:**
-- **Manajemen Meja & QR:** Admin mengelola daftar nomor meja dan mencetak kode QR meja unik dengan token bertanda tangan yang dapat diperbarui (regenerate).
-- **Web QR Menu (PWA Publik):** Pelanggan memindai QR, melihat katalog menu aktif tanpa harus login atau menginstal aplikasi. Pelanggan memilih tipe pesanan Dine In (meja otomatis terisi) atau Take Away (input nama pemanggil).
-- **Pesanan Tunai Pelanggan:** Pesanan tunai masuk dengan status menunggu persetujuan kasir (`PENDING_APPROVAL`).
-- **Notifikasi Kasir:** Seluruh perangkat kasir yang aktif menerima notifikasi realtime (suara audio, push notification, dan indikator badge angka pesanan masuk).
-- **Aksi Approval Kasir:** Kasir dapat menyetujui pesanan (**Terima**), menolak (**Tolak** dengan alasan wajib), atau menyesuaikan item terlebih dahulu (**Edit**).
-- **Pemrosesan Pesanan:** Begitu disetujui kasir, status berubah menjadi `APPROVED`, stok bahan otomatis terpotong, pesanan masuk ke laporan, serta kasir mencetak nota pelanggan dan tiket dapur.
-- **Halaman Status Pelanggan:** Pelanggan dapat memantau status pesanannya di layar HP sendiri (Menunggu Konfirmasi, Diterima, Diproses, Siap Diambil/Disajikan) dengan nomor antrean.
-- **Proteksi & Kedaluwarsa:** Pembatasan frekuensi pesanan (rate limit) untuk mencegah spam. Pesanan tunai yang tidak direspons kasir lebih dari batas waktu (default 10 menit) otomatis menjadi kedaluwarsa (`EXPIRED`) (P1).
+**Kas Net Per Sumber Dana:**
 
-**Selesai Bila:**
-- Pesanan tunai dari web pelanggan muncul di seluruh perangkat kasir aktif dalam hitungan detik.
-- Kasir dapat menyetujui pesanan, memotong stok, mencetak tiket dapur, dan mengabari pelanggan hingga pesanan selesai disajikan.
-- Gangguan jaringan tidak menghilangkan data antrean pesanan pada kasir.
-
----
-
-### Issue #9: Pembayaran QRIS Dinamis via Payment Gateway (Fase 9)
-
-**Tujuan:** Pelanggan dapat membayar pesanan QR menu menggunakan QRIS dinamis dari HP-nya dan pesanan otomatis disetujui tanpa perlu approval manual kasir.
-
-**Prasyarat:** Payment gateway telah ditentukan dan akun merchant telah aktif.
-
-**Cakupan Pekerjaan:**
-- **Penerbitan QRIS Dinamis:** Pelanggan memilih metode bayar QRIS saat checkout di web menu. Server memvalidasi ketersediaan stok, menghitung total, dan membuat tagihan QRIS dinamis melalui payment gateway dengan batas waktu bayar (status `AWAITING_PAYMENT`).
-- **Webhook Verifikasi Pembayaran:** Endpoint webhook publik menerima notifikasi pelunasan dari payment gateway, memverifikasi tanda tangan keamanan, mencocokkan nominal, dan memproses status secara idempoten.
-- **Persetujuan Otomatis:** Setelah pembayaran terverifikasi lunas, status pesanan otomatis berubah menjadi lunas (`PAID`) dan disetujui (`APPROVED`) secara bersamaan.
-- **Notifikasi Kasir & Auto-Print:** Perangkat kasir menerima pemberitahuan pesanan QRIS telah lunas, stok terpotong, dan kasir langsung mencetak nota transaksi serta tiket dapur.
-- **Kedaluwarsa Tagihan:** Tagihan QRIS yang tidak dibayar hingga batas waktu otomatis menjadi `EXPIRED` tanpa memengaruhi stok maupun laporan keuangan.
-- **Batal & Refund QRIS (P1):** Jika pesanan QRIS yang sudah dibayar dibatalkan (misal: stok fisik mendadak tidak mencukupi), pengembalian dana (refund) diproses melalui payment gateway dengan persetujuan PIN Admin.
-
-**Selesai Bila:**
-- Pengujian pembayaran QRIS dinamis berhasil end-to-end (tagihan terbit, dibayar, webhook tervalidasi, pesanan otomatis approved, dan stok terpotong).
-- Webhook palsu ditolak server, dan notifikasi webhook yang terkirim ganda tidak memproses pesanan dua kali.
+| Sumber | Saldo Akhir | Penjualan | Belanja |
+|---|---|---|---|
+| Cash | ... | ... | ... |
+| QRIS | ... | ... | ... |
 
 ---
 
-### Issue #10: Pengujian Perangkat Fisik, Migrasi Skema & Kesiapan Rilis (Fase 10)
+### 2.4 Tab 4 – Summary Penjualan
 
-**Tujuan:** Memastikan seluruh sistem berjalan stabil, bebas error kritis, dan siap beroperasi di outlet fisik.
+**Filter yang Tersedia:**
+- Filter Tanggal & Jam (sama seperti tab 1)
 
-**Cakupan Pekerjaan:**
-- **Uji Perangkat Nyata:** Pengujian menyeluruh pada HP Android dan Tablet Android fisik (Android versi 7.0 ke atas), baik mode portrait maupun landscape.
-- **Optimasi Daya & Notifikasi:** Pengujian notifikasi suara dan push pada berbagai merek perangkat kasir dengan mengonfigurasi pengecualian penghemat daya baterai (battery optimization).
-- **Uji Kompatibilitas Printer:** Pengujian stabilitas cetak struk dan tiket pesanan pada beberapa merek printer Bluetooth thermal standar.
-- **Uji Skenario Ekstrem:** Pengujian simulasi penjualan massal saat jaringan internet diputus tiba-tiba, pengujian batas sesi offline 7 hari, dan pengujian rekonsiliasi data saat koneksi pulih.
-- **Uji Migrasi Basis Data:** Memastikan peningkatan versi aplikasi di masa mendatang tidak merusak atau menghapus data lokal kasir yang belum sempat tersinkronisasi.
-- **Monitoring & Cadangan:** Pemasangan alat pemantau crash/error aplikasi, pencatatan log sinkronisasi server, dan pengujian pemulihan data cadangan database server secara berkala.
-- **Uji Penerimaan Pengguna (UAT):** Simulasi operasional harian outlet bersama pemilik produk hingga dinyatakan siap rilis.
+**Kartu Ringkasan:**
+- Total Transaksi
+- Total Item
+- Total Pendapatan
+- Rata-rata Transaksi
+- Rata-rata/Hari
+- Total Penjualan Hot
+- Total Penjualan Iced
 
-**Selesai Bila:**
-- Seluruh fitur prioritas P0 berfungsi sempurna tanpa cacat kritis terbuka.
-- Aplikasi terbukti andal dalam pergantian mode offline-online di perangkat fisik nyata.
-- Prosedur operasional dan pencadangan data siap digunakan di lingkungan produksi.
+**Grafik:**
+- **Bar Chart** – Sumbu X: Nama Menu, Sumbu Y: Pendapatan (Rp, kelipatan 10.000, maks 10 tingkatan, disesuaikan dengan skala data)
+- **Pie Chart** – Perbandingan Hot vs Iced
 
----
-
-## 5. Ringkasan Ketergantungan Fase (Roadmap)
-
-```
-[Fondasi & Akses]
-  Fase 0 (Fondasi) 
-    └── Fase 1 (Autentikasi, Role, Perangkat)
-          └── Fase 2 (Master Menu / Katalog)
-                └── Fase 3 (Mesin Sinkronisasi Offline-Online)
-
-[Operasional Kasir]
-  Fase 3 
-    └── Fase 4 (POS Kasir & Cetak Struk)
-          ├── Fase 5 (Kas, Shift & Pengeluaran)
-          ├── Fase 6 (Pesanan Online Platform & Laporan)
-          └── Fase 7 (Inventori Bahan Baku, Resep & Stok)
-
-[Integrasi Pemesanan Mandiri Pelanggan]
-  Fase 4 + Fase 7 
-    └── Fase 8 (QR Menu Tunai & Notifikasi Kasir)
-          └── Fase 9 (Pembayaran QRIS Dinamis via Gateway)
-
-[Peluncuran]
-  Semua Fase (0 s/d 9) 
-    └── Fase 10 (Pengujian Perangkat Nyata, Hardening & Rilis)
-```
+**Peringkat:**
+- Top 10 Menu (berdasarkan penjualan)
+- Top 10 Pelanggan (berdasarkan frekuensi/jumlah transaksi)
 
 ---
 
-## 6. Checklist Verifikasi Implementasi (Bagi Developer / AI)
+## 3. Halaman Kelola (7 Halaman Terpisah)
 
-Sebelum menyatakan suatu tugas selesai, lakukan pemeriksaan mandiri berikut:
-- [ ] Apakah fitur tetap berjalan lancar saat mode pesawat diaktifkan (tanpa internet)? *(Kecuali modul web QR pelanggan dan webhook gateway yang memang butuh jaringan).*
-- [ ] Apakah seluruh pembuatan data baru menggunakan ID berformat UUID dari perangkat?
-- [ ] Apakah tampilan antarmuka kasir sudah diuji pada resolusi HP (Portrait) dan Tablet (Landscape)?
-- [ ] Apakah kasir berhasil dicegah dari melihat angka HPP dan margin laba kotor?
-- [ ] Apakah aksi sensitif (void, refund, diskon khusus) selalu meminta verifikasi PIN Admin?
-- [ ] Apakah nilai mata uang dihitung tanpa pembulatan pecahan desimal yang keliru?
-- [ ] Apakah data transaksi yang dibuat saat offline langsung tercatat di antrean sinkronisasi lokal?
+> Halaman Kelola hanya bisa diakses oleh **Admin** dan **Superadmin**.
+>
+> **Pola navigasi:** Dari halaman utama Kelola, klik salah satu fitur → pindah ke halaman fitur tersebut (halaman penuh). Navbar/bottom bar tetap menampilkan posisi di "Kelola". Setiap fitur = 1 halaman terpisah.
+
+---
+
+### 3.1 Manajemen Menu
+
+**Fungsi Utama:**
+- Tampilkan daftar semua menu (nama, harga jual, kategori, status aktif/nonaktif)
+- Tambah menu baru
+- Edit menu yang sudah ada
+- Hapus / nonaktifkan menu
+
+**Sub-fitur: Setting Harga Jual**
+- Harga jual bisa diatur manual atau otomatis dari HPP + markup (persentase)
+- Pembulatan harga jual bisa dikonfigurasi (misal ke ratusan atau ribuan terdekat)
+
+---
+
+### 3.2 Manajemen Bahan Baku
+
+**Fungsi Utama:**
+- Tampilkan daftar bahan baku (nama, satuan, stok saat ini, HPP per satuan)
+- Tambah bahan baku baru
+- Edit data bahan baku
+- Hapus bahan baku
+
+**Sub-fitur: Push ke Stok**
+- Tombol atau aksi untuk memindahkan/menambahkan bahan baku langsung ke modul Stok
+
+---
+
+### 3.3 Manajemen Resep
+
+**Fungsi Utama:**
+- Tampilkan daftar resep yang terdaftar per menu
+- Tambah resep baru (tautkan bahan baku + jumlah per sajian)
+- Edit resep yang ada
+- Hapus resep
+
+**Tipe Resep:**
+- **Umum** – berlaku untuk semua tipe suhu
+- **Hot Only** – hanya untuk minuman Hot
+- **Iced Only** – hanya untuk minuman Iced
+
+---
+
+### 3.4 Manajemen Stok
+
+**Fungsi Utama:**
+- Tampilkan stok semua bahan baku saat ini
+- **Tambah Stok** – input penambahan stok (nama bahan, jumlah, tanggal)
+- **Reset Stok** – kembalikan stok ke nol atau ke nilai awal
+- Label **"Stok habis"** otomatis tampil ketika stok suatu bahan baku = 0
+- **Peringatan stok rendah** – tampil indikator kuning/peringatan jika stok ≤ 20% dari jumlah normal
+
+---
+
+### 3.5 Meja dan QR
+
+**Fungsi Utama:**
+- Tampilkan daftar meja yang terdaftar (nama/nomor meja, QR code-nya)
+- Tambah meja baru
+- Edit nama/nomor meja
+- Hapus meja
+
+**Sub-fitur QR Code:**
+- Setiap meja memiliki QR Code unik
+- QR bisa disimpan sebagai gambar atau diunduh langsung dari aplikasi
+
+---
+
+### 3.6 Manajemen Channel
+
+**Fungsi Utama:**
+- Tampilkan daftar channel pembayaran (Cash, QRIS, dll)
+- Tambah channel baru
+- Edit channel (nama, kode, persentase komisi/fee)
+- Hapus channel
+
+**Data per Channel:**
+- Nama channel
+- Kode channel
+- Persentase komisi/fee
+
+---
+
+### 3.7 Manajemen Akun *(Superadmin Only)*
+
+**Fungsi Utama:**
+- Tampilkan daftar semua akun pengguna
+- Tambah akun baru
+- Edit akun (nama, username, password, role)
+- Hapus akun
+
+**Hak Akses per Akun:**
+- Role yang tersedia: **Superadmin**, **Admin**, **Kasir**
+- Setiap role memiliki batasan akses yang berbeda (lihat bagian Aturan Hak Akses)
+
+---
+
+## 4. Aturan Hak Akses
+
+| Fitur / Halaman | Superadmin | Admin | Kasir |
+|---|---|---|---|
+| Halaman POS | ✅ | ✅ | ✅ |
+| Laporan Penjualan – lihat | ✅ | ✅ | ✅ |
+| Laporan Penjualan – hapus/edit | ✅ | ✅ | ❌ |
+| Reset Penjualan | ✅ | ✅ | ❌ |
+| Laporan Pengeluaran – lihat | ✅ | ✅ | ✅ |
+| Tambah/Edit/Hapus Pengeluaran | ✅ | ✅ | ❌ |
+| Reset Pengeluaran | ✅ | ✅ | ❌ |
+| Summary Kas & Penjualan | ✅ | ✅ | ✅ |
+| Download PDF/CSV | ✅ | ✅ | ✅ |
+| Halaman Kelola (semua sub-halaman) | ✅ | ✅ | ❌ |
+| Manajemen Akun | ✅ | ❌ | ❌ |
+
+---
+
+## 5. Integrasi Backend & Database
+
+### 5.1 Endpoint Backend (Flask) yang Perlu Ditambah/Diperbarui
+
+Berikut adalah daftar **area** endpoint yang perlu ditinjau dan dilengkapi:
+
+- **Transaksi:** Tambah field `customer_name`, `discount`, `temperature_type` pada setiap transaksi baru/lama
+- **Laporan Penjualan:** Endpoint filter berdasarkan tanggal, metode pembayaran, tipe suhu; endpoint hapus/edit transaksi
+- **Pengeluaran:** Endpoint CRUD pengeluaran dengan field tipe (Umum/Bahan Baku) dan sumber dana
+- **Summary Kas:** Endpoint agregasi kas (penjualan, pengeluaran, pindah dana, tambah dana) per periode
+- **Summary Penjualan:** Endpoint agregasi per menu, per pelanggan, grafik data
+- **Resep:** Endpoint CRUD resep dengan tipe (Umum/Hot/Iced)
+- **Stok:** Endpoint tambah stok, reset stok, indikator stok habis/rendah
+- **Channel:** Endpoint CRUD channel dengan field komisi
+- **Meja/QR:** Endpoint CRUD meja dan generate QR
+
+### 5.2 Skema Database – Field Baru yang Perlu Ditambah
+
+> Pastikan migrasi database (MySQL dan SQLite) dilakukan untuk field-field baru berikut:
+
+| Tabel | Field Baru |
+|---|---|
+| `transactions` | `customer_name`, `discount`, `temperature_type` |
+| `expenses` | `expense_type` (Umum/Bahan Baku), `source_fund` |
+| `recipes` | `recipe_type` (Umum/Hot/Iced) |
+| `channels` | `commission_rate` |
+| `fund_transfers` | Tabel baru: tanggal, dari sumber, ke sumber, jumlah, keterangan |
+| `fund_additions` | Tabel baru: tanggal, sumber dana, jumlah, keterangan |
+
+### 5.3 Sinkronisasi Online/Offline
+
+- Aplikasi harus bisa berjalan **offline** menggunakan SQLite lokal
+- Ketika koneksi tersedia, data SQLite **disinkronkan** ke MySQL server
+- Konflik sinkronisasi diselesaikan dengan aturan: data terbaru (timestamp) menang
+- Semua endpoint Flask harus mengembalikan response yang kompatibel dengan model data Flutter
+
+---
+
+## Aturan Layout & Tampilan
+
+> Bagian ini **wajib diikuti** di semua halaman dan komponen. Tujuannya adalah tampilan yang rapi, presisi, dan tidak ada elemen yang tumpang tindih atau terpotong di layar manapun.
+
+---
+
+### 6.1 Prinsip Dasar Layout
+
+- **Tidak ada tumpang tindih (overlap):** Setiap widget harus memiliki batas (padding/margin) yang cukup agar tidak bertabrakan dengan widget lain.
+- **Auto layout responsif:** Layout harus menyesuaikan ukuran layar secara otomatis — baik di HP Android ukuran kecil (5"), sedang (6"), maupun tablet (8"–10"). Jangan gunakan ukuran piksel hardcoded.
+- **Jarak antar elemen konsisten:** Gunakan satuan spacing yang seragam di seluruh aplikasi:
+  - Padding dalam card/form: `16px`
+  - Jarak antar section/kartu: `12px`
+  - Jarak antar form field: `8px`
+  - Jarak antar tombol: `8px`
+
+---
+
+### 6.2 Jarak & Pemisah Antar Form / Section
+
+- Setiap **form** (misalnya form Tambah Pengeluaran, form Pindah Dana) harus dibungkus dalam `Card` atau `Container` dengan border/shadow tipis agar terlihat sebagai satu kesatuan.
+- Antara satu form dan form berikutnya (atau antara form dan tabel/kartu lainnya), berikan **jarak vertikal minimal 16px**.
+- **Jangan satukan** dua form berbeda dalam satu Card — pisahkan secara visual agar tidak membingungkan pengguna.
+- Filter/tombol di bagian atas halaman dipisahkan dari konten utama dengan **garis pemisah (Divider)** atau jarak vertikal yang jelas.
+- Tombol aksi (Simpan, Batal, Proses, dll) harus selalu berada **di baris paling bawah form**, tidak menyatu dengan field input.
+
+---
+
+### 6.3 Tabel – Tidak Ada Scroll Horizontal
+
+- **Tabel harus tampil penuh dalam lebar layar** tanpa scroll ke kiri/kanan.
+- Strategi yang harus diterapkan agar tabel muat di layar:
+  1. **Prioritaskan kolom penting** – tampilkan hanya kolom yang paling penting secara default. Kolom yang kurang penting bisa disembunyikan atau ditampilkan via ekspansi row.
+  2. **Lebar kolom fleksibel (flex)** – gunakan `flex` atau `Expanded` agar tiap kolom menyesuaikan lebar layar secara proporsional, bukan lebar tetap.
+  3. **Kolom teks panjang disingkat** – teks yang melebihi lebar kolom dipotong dengan ellipsis (`...`) dan bisa dilihat lengkap saat row di-tap.
+  4. **Kolom Aksi selalu muat** – kolom Aksi (tombol Hapus, Edit, Cetak) diberi lebar tetap yang cukup dan tidak boleh terpotong; jika tombol terlalu banyak, gunakan dropdown menu (icon titik tiga / kebab menu).
+  5. **Hindari tabel dengan >6 kolom tampil bersamaan** – jika kolom banyak, pertimbangkan tampilan card-list (tiap baris transaksi jadi card), dengan detail bisa di-expand atau dibuka ke halaman detail.
+- **Scroll vertikal diperbolehkan** – tabel boleh panjang ke bawah dan di-scroll secara vertikal.
+
+---
+
+### 6.4 Kartu Ringkasan (Summary Cards)
+
+- Summary cards (Total Transaksi, Total Pendapatan, dll) ditampilkan dalam **grid 2 kolom** agar muat di layar tanpa scroll horizontal.
+- Untuk tablet, gunakan **grid 3–4 kolom**.
+- Setiap card memiliki padding internal yang seragam dan teks yang tidak terpotong (gunakan `FittedBox` atau `AutoSizeText` jika nilai angka sangat panjang).
+
+---
+
+### 6.5 Filter & Tombol Aksi
+
+- Filter tanggal, dropdown metode pembayaran, dan filter lainnya disusun **secara vertikal** (satu filter per baris) atau **wrap horizontal** (jika layar cukup lebar).
+- Tombol aksi besar (Reset, Download, Simpan) selalu memiliki lebar penuh (`width: double.infinity`) agar mudah di-tap di layar sentuh.
+- Tombol-tombol kecil yang sejajar (misalnya Batal & Simpan) menggunakan `Row` dengan `Expanded` agar membagi lebar sama rata dan tidak overflow.
+
+---
+
+### 6.6 Typografi & Presisi Visual
+
+- Gunakan ukuran font yang konsisten:
+  - Judul halaman: `20–22px`, bold
+  - Label section: `14–16px`, semibold
+  - Konten/data: `12–14px`, regular
+  - Label tabel header: `12px`, bold, warna lebih gelap dari isi
+- Angka uang (Rp) selalu diformat dengan pemisah ribuan (contoh: `Rp 125.000`).
+- Tanggal/jam ditampilkan dalam format Indonesia: `DD MMM YYYY` dan `HH:mm`.
+- Warna teks harus kontras dengan background — hindari teks abu-abu muda di background putih.
+
+---
+
+## Catatan untuk Implementasi
+
+1. **Navigasi Kelola:** Gunakan pola nested navigation atau named routes sehingga setiap sub-halaman Kelola bisa diakses mandiri tapi navbar Kelola tetap terlihat.
+2. **Filter Tanggal:** Gunakan komponen date picker yang mendukung pilihan hari tunggal, rentang tanggal (minggu), dan bulan.
+3. **Grafik:** Gunakan library Flutter yang sudah ada di proyek (seperti `fl_chart`) untuk Bar Chart dan Pie Chart.
+4. **QR Code:** Gunakan library QR generator Flutter dan pastikan bisa disimpan ke galeri perangkat.
+5. **Cetak Struk:** Pastikan struk yang dicetak ulang memuat semua field terbaru (Nama Pelanggan, Tipe Suhu, Diskon, dll).
+6. **Kirim ke WA:** Gunakan deep link WhatsApp (`wa.me`) dengan pesan yang berisi ringkasan transaksi.
+7. **Akses Role:** Semua pembatasan akses harus dicek di sisi Flutter (UI) dan sisi backend (API).
+8. **State Management:** Konsisten menggunakan Riverpod (sudah digunakan di proyek).
+9. **Layout:** Ikuti semua aturan layout di Bagian 6 — tidak ada tumpang tindih, tidak ada scroll horizontal pada tabel, semua elemen muat di layar.
+
+---
+
+*Dokumen ini dibuat berdasarkan PRD v3.0 dan diskusi pengembangan fitur POS Jou Coffee.*
+*Branch: `edit_frontend` | Dibuat: November 2026*
