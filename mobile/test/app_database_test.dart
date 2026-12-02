@@ -29,6 +29,20 @@ void main() {
     expect(await database.getPendingOrders(), isEmpty);
   });
 
+  test('caches receipt templates separately for each outlet', () async {
+    await database.cacheReceiptTemplate('outlet-1', '{"store_name":"One"}');
+    await database.cacheReceiptTemplate('outlet-2', '{"store_name":"Two"}');
+
+    expect(
+      await database.readCachedReceiptTemplate('outlet-1'),
+      '{"store_name":"One"}',
+    );
+    expect(
+      await database.readCachedReceiptTemplate('outlet-2'),
+      '{"store_name":"Two"}',
+    );
+  });
+
   test('records an actionable sync error on the queued order', () async {
     await database.enqueueOrder('key-2', '{"idempotency_key":"key-2"}');
     await database.setPendingOrderError('key-2', 'Server tidak tersedia');

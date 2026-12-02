@@ -142,6 +142,8 @@ def record_stock_movement(ingredient_id: str, movement_type: str, quantity: Deci
     if not balance:
         balance = StockBalance(ingredient_id=ingredient_id, current_stock=Decimal("0.0000"))
         db.session.add(balance)
+    elif balance.deleted_at is not None:
+        balance.deleted_at = None
 
     new_stock = balance.current_stock + quantity
     if new_stock < 0:

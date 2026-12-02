@@ -4,7 +4,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship
 from app.extensions import db
-from app.common.models import SyncBaseModel, get_utc_now
+from app.common.models import OutletScopedModel, SyncBaseModel, get_utc_now
 
 
 # Order status constants
@@ -34,16 +34,37 @@ TYPE_TAKE_AWAY = "TAKE_AWAY"
 TYPE_DELIVERY = "DELIVERY"
 
 
-class Table(SyncBaseModel):
+class Table(OutletScopedModel, SyncBaseModel):
     __tablename__ = "tables"
+    __table_args__ = (
+        UniqueConstraint(
+            "outlet_id",
+            "table_number",
+            name="uq_table_outlet_number",
+        ),
+    )
 
-    table_number = Column(String(20), unique=True, nullable=False, index=True)
+    table_number = Column(String(20), nullable=False, index=True)
     name = Column(String(50), nullable=True)  # e.g., Meja 1, Meja Bar
     qr_token = Column(String(255), unique=True, nullable=False, index=True)
     is_active = Column(Boolean, default=True, nullable=False)
 
 
-class Order(SyncBaseModel):
+class ReceiptTemplate(OutletScopedModel, SyncBaseModel):
+    __tablename__ = "receipt_templates"
+    __table_args__ = (
+        UniqueConstraint("outlet_id", name="uq_receipt_templates_outlet"),
+    )
+
+    store_name = Column(String(100), nullable=False, default="JOU COFFEE")
+    address = Column(String(255), nullable=False, default="")
+    phone = Column(String(32), nullable=False, default="")
+    header_text = Column(Text, nullable=False, default="")
+    footer_text = Column(Text, nullable=False, default="")
+    additional_note = Column(Text, nullable=False, default="")
+
+
+class Order(OutletScopedModel, SyncBaseModel):
     __tablename__ = "orders"
     __table_args__ = (
         UniqueConstraint(
@@ -57,6 +78,7 @@ class Order(SyncBaseModel):
     source = Column(String(30), default=SOURCE_POS, nullable=False)  # POS, QR, ONLINE_PLATFORM
     order_type = Column(String(30), default=TYPE_DINE_IN, nullable=False)  # DINE_IN, TAKE_AWAY, DELIVERY
     table_id = Column(String(36), ForeignKey("tables.id"), nullable=True, index=True)
+    table_number = Column(String(50), nullable=True)
     channel_id = Column(String(36), ForeignKey("sales_channels.id"), nullable=True, index=True)
     external_order_id = Column(String(100), nullable=True, index=True)
     status = Column(String(30), default=STATUS_APPROVED, nullable=False, index=True)
@@ -68,6 +90,7 @@ class Order(SyncBaseModel):
     total = Column(Numeric(15, 2), default=0.00, nullable=False)
     
     customer_name = Column(String(100), nullable=True)
+    customer_phone = Column(String(32), nullable=True)
     shift_id = Column(String(36), nullable=True, index=True)
     approved_by = Column(String(36), nullable=True)
     approved_at = Column(DateTime, nullable=True)
@@ -81,7 +104,7 @@ class Order(SyncBaseModel):
     status_logs = relationship("OrderStatusLog", back_populates="order", cascade="all, delete-orphan")
 
 
-class OrderItem(SyncBaseModel):
+class OrderItem(OutletScopedModel, SyncBaseModel):
     __tablename__ = "order_items"
 
     order_id = Column(String(36), ForeignKey("orders.id"), nullable=False, index=True)
@@ -102,7 +125,7 @@ class OrderItem(SyncBaseModel):
     modifiers = relationship("OrderItemModifier", back_populates="order_item", cascade="all, delete-orphan")
 
 
-class OrderItemModifier(SyncBaseModel):
+class OrderItemModifier(OutletScopedModel, SyncBaseModel):
     __tablename__ = "order_item_modifiers"
 
     order_item_id = Column(String(36), ForeignKey("order_items.id"), nullable=False, index=True)
@@ -114,7 +137,7 @@ class OrderItemModifier(SyncBaseModel):
     modifier = relationship("app.catalog.models.Modifier")
 
 
-class Payment(SyncBaseModel):
+class Payment(OutletScopedModel, SyncBaseModel):
     __tablename__ = "payments"
 
     order_id = Column(String(36), ForeignKey("orders.id"), nullable=False, index=True)
@@ -131,7 +154,7 @@ class Payment(SyncBaseModel):
     order = relationship("Order", back_populates="payments")
 
 
-class OrderStatusLog(SyncBaseModel):
+class OrderStatusLog(OutletScopedModel, SyncBaseModel):
     __tablename__ = "order_status_logs"
 
     order_id = Column(String(36), ForeignKey("orders.id"), nullable=False, index=True)

@@ -25,6 +25,23 @@ void main() {
             price: 22000,
             available: true,
             variants: [],
+            temperatureType: 'PILIHAN',
+          ),
+          MenuProduct(
+            id: 'espresso',
+            name: 'Espresso',
+            price: 18000,
+            available: true,
+            variants: [],
+            temperatureType: 'HOT_ONLY',
+          ),
+          MenuProduct(
+            id: 'cold-brew',
+            name: 'Cold Brew',
+            price: 24000,
+            available: true,
+            variants: [],
+            temperatureType: 'ICED_ONLY',
           ),
         ]),
       ],
@@ -49,7 +66,26 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.widgetWithText(FilledButton, 'Tambah'));
+    expect(find.text('Hot / Iced'), findsOneWidget);
+    expect(find.text('Hot Only'), findsOneWidget);
+    expect(find.text('Iced Only'), findsOneWidget);
+    expect(find.byIcon(Icons.coffee), findsNothing);
+    expect(
+      tester.widget<Text>(find.text('Hot Only')).style?.color,
+      Colors.red.shade700,
+    );
+    expect(
+      tester.widget<Text>(find.text('Iced Only')).style?.color,
+      Colors.blue.shade700,
+    );
+
+    final latteCard = find.ancestor(
+      of: find.text('Latte'),
+      matching: find.byType(Card),
+    );
+    await tester.tap(
+      find.descendant(of: latteCard, matching: find.byType(FilledButton)),
+    );
     await tester.pumpAndSettle();
     await tester.tap(
       find.descendant(
@@ -61,11 +97,11 @@ void main() {
     await tester.tap(find.text('Lihat'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Online'));
+    await tester.tap(find.text('Delivery'));
     await tester.pumpAndSettle();
     expect(find.text('Channel'), findsOneWidget);
     expect(find.text('ID pesanan platform'), findsOneWidget);
-    expect(find.text('Meja'), findsNothing);
+    expect(find.text('Nomor Meja'), findsNothing);
 
     await tester.tap(find.text('Take Away'));
     await tester.pumpAndSettle();
@@ -80,6 +116,24 @@ void main() {
       ),
       'Pelanggan Uji',
     );
+
+    await tester.tap(find.text('Dine In'));
+    await tester.pumpAndSettle();
+    expect(find.text('Nomor Meja'), findsOneWidget);
+    await tester.enterText(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is TextField && widget.decoration?.labelText == 'Nomor Meja',
+      ),
+      'A-01',
+    );
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    tester.view.viewInsets = const FakeViewPadding();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Take Away'));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('QRIS statis'));
     await tester.pumpAndSettle();
@@ -100,6 +154,16 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is TextField &&
+            widget.decoration?.labelText == 'Uang diterima',
+      ),
+      '30000',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Kembalian Rp 8.000'), findsOneWidget);
     await tester.tap(
       find.descendant(
         of: find.byType(AlertDialog),

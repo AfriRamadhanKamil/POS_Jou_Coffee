@@ -8,7 +8,14 @@ from app.extensions import limiter
 from itsdangerous import URLSafeTimedSerializer
 from app.extensions import db
 from app.common.response import api_response, error_response
-from app.common.auth import verify_password, hash_password, ROLE_KASIR
+from app.common.auth import (
+    verify_password,
+    hash_password,
+    ROLE_KASIR,
+    ROLE_ADMIN,
+    ROLE_SUPER_ADMIN,
+)
+from app.common.models import Outlet
 from app.auth.models import User, Device, AuditLog
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/v1/auth")
@@ -60,6 +67,12 @@ def login():
     )
     if not user or not (valid_password or valid_pin):
         return error_response("Username atau password salah", 401)
+    outlet = Outlet.query_active().filter_by(
+        id=user.outlet_id,
+        is_active=True,
+    ).first()
+    if not outlet:
+        return error_response("Outlet akun ini tidak aktif", 403)
 
     # Check device if device_id provided
     if device_id:
@@ -83,7 +96,8 @@ def login():
     additional_claims = {
         "role": user.role,
         "name": user.name,
-        "device_id": device_id
+        "device_id": device_id,
+        "outlet_id": user.outlet_id,
     }
     access_token = create_access_token(identity=user.id, additional_claims=additional_claims)
     refresh_token = create_refresh_token(identity=user.id, additional_claims=additional_claims)
@@ -96,6 +110,8 @@ def login():
             "username": user.username,
             "name": user.name,
             "role": user.role,
+            "outlet_id": user.outlet_id,
+            "outlet_name": outlet.name,
         }
     }, "Login berhasil")
 
@@ -113,7 +129,8 @@ def refresh():
     additional_claims = {
         "role": user.role,
         "name": user.name,
-        "device_id": claims.get("device_id")
+        "device_id": claims.get("device_id"),
+        "outlet_id": user.outlet_id,
     }
     new_access_token = create_access_token(identity=user.id, additional_claims=additional_claims)
     return api_response({"access_token": new_access_token}, "Token refreshed")
@@ -141,7 +158,16 @@ def verify_pin():
     # If verification requires admin role PIN specifically
     if target_role == "admin":
         # Find any active admin/super_admin with this PIN
-        admins = User.query.filter(User.role.in_(["admin", "super_admin"]), User.is_active.is_(True)).all()
+        admins = User.query.filter(
+            User.is_active.is_(True),
+            db.or_(
+                User.role == ROLE_SUPER_ADMIN,
+                db.and_(
+                    User.role == ROLE_ADMIN,
+                    User.outlet_id == user.outlet_id,
+                ),
+            ),
+        ).all()
         for adm in admins:
             if adm.pin_hash and verify_password(adm.pin_hash, pin):
                 serializer = URLSafeTimedSerializer(

@@ -2,10 +2,10 @@ from sqlalchemy import (
     Column, String, Boolean, Text, BigInteger, Integer, DateTime, UniqueConstraint
 )
 from app.extensions import db
-from app.common.models import SyncBaseModel, get_utc_now
+from app.common.models import OutletScopedModel, SyncBaseModel, get_utc_now
 
 
-class Notification(SyncBaseModel):
+class Notification(OutletScopedModel, SyncBaseModel):
     __tablename__ = "notifications"
 
     user_id = Column(String(36), nullable=True, index=True)
@@ -25,7 +25,7 @@ class Setting(db.Model):
     updated_at = Column(DateTime, default=get_utc_now, onupdate=get_utc_now)
 
 
-class SyncChange(db.Model):
+class SyncChange(OutletScopedModel, db.Model):
     __tablename__ = "sync_changes"
     __table_args__ = (
         UniqueConstraint(

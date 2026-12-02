@@ -333,18 +333,27 @@ Berikut adalah daftar **area** endpoint yang perlu ditinjau dan dilengkapi:
 - **Channel:** Endpoint CRUD channel dengan field komisi
 - **Meja/QR:** Endpoint CRUD meja dan generate QR
 
-### 5.2 Skema Database – Field Baru yang Perlu Ditambah
+### 5.2 Pemetaan Fitur ke Database Saat Ini
 
-> Pastikan migrasi database (MySQL dan SQLite) dilakukan untuk field-field baru berikut:
+> Gunakan model dan migrasi di backend sebagai acuan. Jangan membuat tabel atau
+> field baru sebelum memastikan data tersebut belum tersedia dengan nama lain.
 
-| Tabel | Field Baru |
-|---|---|
-| `transactions` | `customer_name`, `discount`, `temperature_type` |
-| `expenses` | `expense_type` (Umum/Bahan Baku), `source_fund` |
-| `recipes` | `recipe_type` (Umum/Hot/Iced) |
-| `channels` | `commission_rate` |
-| `fund_transfers` | Tabel baru: tanggal, dari sumber, ke sumber, jumlah, keterangan |
-| `fund_additions` | Tabel baru: tanggal, sumber dana, jumlah, keterangan |
+| Kebutuhan | Tabel yang digunakan | Data utama |
+|---|---|---|
+| Menu dan harga | `categories`, `menus`, `menu_variants`, `menu_channel_prices` | Kategori, kode menu, tipe suhu, harga, varian, harga per channel |
+| Resep dan bahan baku | `recipes`, `recipe_items`, `ingredients`, `units` | Tipe resep, bahan, satuan, dan jumlah per sajian |
+| Stok | `stock_balances`, `stock_movements`, `stock_opnames`, `stock_opname_items`, `stock_additions`, `purchases`, `purchase_items` | Saldo, riwayat perubahan, stok opname, dan pembelian |
+| Transaksi | `orders`, `order_items`, `payments` | Nama pelanggan dan diskon di pesanan; suhu dan detail item di item pesanan; pembayaran di tabel pembayaran |
+| Pengeluaran | `expenses`, `expense_categories` | Nama, tipe pengeluaran, sumber dana, jumlah, catatan, dan tanggal |
+| Kas | `cash_shifts`, `cash_movements`, `fund_transfers`, `fund_additions` | Shift kas, pergerakan, pemindahan, dan penambahan dana |
+| Channel | `sales_channels`, `menu_channel_prices` | Nama, kode, persentase komisi, dan harga menu per channel |
+| Meja dan akun | `tables`, `users`, `roles`, `permissions`, `user_permissions` | Identitas meja/QR dan akun beserta hak akses |
+
+Sebelum implementasi, cocokkan pemetaan ini dengan model backend dan migrasi
+terbaru. Field seperti `customer_name`, `discount`, `temperature_type`,
+`expense_type`, `fund`, dan `commission_percent` sudah menjadi bagian skema
+aplikasi saat ini. Terapkan migrasi pada database yang benar-benar digunakan
+server, bukan hanya pada database lokal atau database pengujian.
 
 ### 5.3 Sinkronisasi Online/Offline
 
@@ -352,6 +361,22 @@ Berikut adalah daftar **area** endpoint yang perlu ditinjau dan dilengkapi:
 - Ketika koneksi tersedia, data SQLite **disinkronkan** ke MySQL server
 - Konflik sinkronisasi diselesaikan dengan aturan: data terbaru (timestamp) menang
 - Semua endpoint Flask harus mengembalikan response yang kompatibel dengan model data Flutter
+
+### 5.4 Tahapan Implementasi
+
+1. Tinjau kebutuhan fitur dan alur yang sudah ada di Flutter, API, model backend,
+   serta migrasi database.
+2. Petakan setiap data ke tabel dan field yang sudah tersedia. Catat hanya
+   perubahan skema yang benar-benar belum didukung.
+3. Jika skema perlu berubah, buat migrasi yang menjaga data lama dan dapat
+   diterapkan pada database yang dipakai aplikasi.
+4. Selaraskan validasi serta response API dengan model database, kemudian
+   hubungkan form dan tampilan Flutter ke endpoint terkait.
+5. Uji alur tambah, baca, ubah, dan hapus beserta dampaknya pada laporan,
+   stok, hak akses, dan sinkronisasi.
+6. Sebelum rilis, periksa log backend dan pastikan migrasi sudah diterapkan pada
+   server/database tujuan. Jika penyimpanan menu membalas HTTP 500, gunakan
+   log backend untuk membedakan masalah skema, data, dan koneksi database.
 
 ---
 

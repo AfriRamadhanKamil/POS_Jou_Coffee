@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../app/providers.dart';
 import '../../data/api/api_client.dart';
@@ -32,6 +33,33 @@ class AccountScreen extends ConsumerWidget {
         Text('Akun', style: Theme.of(context).textTheme.titleLarge),
         const SizedBox(height: 12),
         _ProfileCard(name: session.name, role: session.role),
+        const SizedBox(height: 12),
+        ref
+            .watch(accountDataProvider)
+            .when(
+              data: (data) => ShiftCard(
+                shift: data.shift,
+                onChanged: () => ref.invalidate(accountDataProvider),
+              ),
+              loading: () => const Card(
+                child: Padding(
+                  padding: EdgeInsets.all(20),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+              ),
+              error: (error, stackTrace) => Card(
+                child: ListTile(
+                  leading: const Icon(Icons.cloud_off_outlined),
+                  title: const Text('Data shift belum dapat dimuat.'),
+                  subtitle: Text(apiErrorMessage(error)),
+                  trailing: IconButton(
+                    tooltip: 'Coba lagi',
+                    onPressed: () => ref.invalidate(accountDataProvider),
+                    icon: const Icon(Icons.refresh),
+                  ),
+                ),
+              ),
+            ),
         const SizedBox(height: 12),
         Card(
           child: Column(
@@ -161,7 +189,13 @@ class ShiftCard extends ConsumerWidget {
     try {
       await ref
           .read(apiClientProvider)
-          .postData('/shifts/open', body: {'starting_cash': amount});
+          .postData(
+            '/shifts/open',
+            body: {
+              'starting_cash': amount,
+              'idempotency_key': const Uuid().v4(),
+            },
+          );
       onChanged();
     } on Exception catch (error) {
       if (context.mounted) _showError(context, apiErrorMessage(error));
@@ -176,7 +210,13 @@ class ShiftCard extends ConsumerWidget {
     try {
       final result = await ref
           .read(apiClientProvider)
-          .postData('/shifts/$id/close', body: {'ending_cash_actual': amount});
+          .postData(
+            '/shifts/$id/close',
+            body: {
+              'ending_cash_actual': amount,
+              'idempotency_key': const Uuid().v4(),
+            },
+          );
       onChanged();
       if (context.mounted) {
         showDialog<void>(
@@ -202,38 +242,10 @@ class ShiftCard extends ConsumerWidget {
   }
 
   Future<double?> _askAmount(BuildContext context, String title) async {
-    final controller = TextEditingController();
-    final value = await showDialog<double>(
+    return showDialog<double>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Nominal',
-            prefixText: 'Rp ',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Batal'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final amount =
-                  double.tryParse(controller.text.replaceAll('.', '')) ?? 0;
-              if (amount > 0) Navigator.pop(context, amount);
-            },
-            child: const Text('Simpan'),
-          ),
-        ],
-      ),
+      builder: (context) => _ShiftAmountDialog(title: title),
     );
-    controller.dispose();
-    return value;
   }
 
   Future<void> _recordMovement(BuildContext context, WidgetRef ref) async {
@@ -254,6 +266,7 @@ class ShiftCard extends ConsumerWidget {
               'type': movement.type,
               'amount': movement.amount,
               'notes': movement.notes,
+              'idempotency_key': const Uuid().v4(),
             },
           );
       onChanged();
@@ -334,6 +347,53 @@ class ShiftCard extends ConsumerWidget {
       ),
     );
   }
+}
+
+class _ShiftAmountDialog extends StatefulWidget {
+  const _ShiftAmountDialog({required this.title});
+
+  final String title;
+
+  @override
+  State<_ShiftAmountDialog> createState() => _ShiftAmountDialogState();
+}
+
+class _ShiftAmountDialogState extends State<_ShiftAmountDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.title),
+    content: TextField(
+      controller: _controller,
+      autofocus: true,
+      keyboardType: TextInputType.number,
+      decoration: const InputDecoration(
+        labelText: 'Nominal',
+        prefixText: 'Rp ',
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Batal'),
+      ),
+      FilledButton(
+        onPressed: () {
+          final amount =
+              double.tryParse(_controller.text.replaceAll('.', '')) ?? 0;
+          if (amount > 0) Navigator.pop(context, amount);
+        },
+        child: const Text('Simpan'),
+      ),
+    ],
+  );
 }
 
 class _CashMovement {

@@ -42,9 +42,9 @@ Folder backend dibagi menurut fungsi, seperti `auth`, `catalog`, `orders`, `inve
 - Login dan token JWT; otorisasi berbasis role Kasir, Admin/Owner, dan Super Admin.
 - Endpoint katalog POS, pesanan, status pesanan, dan inbox pesanan QR yang menunggu approval.
 - Endpoint manajemen kategori, menu, bahan, satuan, resep, stok, pembelian, dan stock opname sesuai cakupan yang sudah tersedia.
-- Endpoint pengeluaran dan kategori pengeluaran, shift/kas, laporan, pengguna/perangkat, dan konfigurasi meja/QR.
+- Endpoint pengeluaran dan kategori pengeluaran, shift/kas, laporan, pengguna/perangkat, outlet, dan QR menu.
 - QR Menu publik untuk membaca menu, mengirim pesanan, dan melihat status.
-- Integrasi teknis Midtrans QRIS di backend, termasuk alur charge/status/webhook. Penggunaan sungguhan tetap memerlukan kredensial merchant valid dan tes end-to-end.
+- Integrasi teknis Midtrans QRIS di backend; pesanan dari web QR dibayar di kasir.
 - Health check `GET /api/v1/health` memeriksa API dan koneksi database.
 - Development dapat berjalan tanpa Redis untuk satu proses; konfigurasi production mensyaratkan infrastruktur/secret yang lebih lengkap.
 
@@ -55,12 +55,13 @@ Folder backend dibagi menurut fungsi, seperti `auth`, `catalog`, `orders`, `inve
 - Transaksi POS yang gagal dikirim karena koneksi atau gangguan server disimpan ke SQLite, dapat dilihat pada antrean, dan bisa dicoba sinkron kembali.
 - Retry transaksi memakai idempotency key agar permintaan ulang tidak membuat pesanan server ganda.
 - Indikator koneksi dan jumlah transaksi tertunda.
-- Komponen cetak Bluetooth ESC/POS, QR meja, serta koneksi WebSocket tersedia dalam aplikasi.
+- Perubahan data server mendorong pembaruan katalog POS, pesanan, laporan, kelola, dan akun melalui WebSocket; saat koneksi realtime terputus, layar aktif memuat ulang berkala.
+- Komponen cetak Bluetooth ESC/POS dan pembuat QR menu tersedia dalam aplikasi.
 - Android mencoba sinkronisasi terjadwal; iOS terutama mencoba kembali saat aplikasi aktif. Jadwal background iOS tidak dijamin sistem operasi.
 
 ### QR Menu PWA
 
-- Web pelanggan untuk membuka menu menggunakan token meja, membuat pesanan, melihat status, dan mengikuti alur QRIS.
+- Web pelanggan membuka menu dari QR, mengirim pesanan ke inbox kasir, dan melihat status. Pembayaran dilakukan di kasir, lalu kasir mencetak struk. Perubahan menu dan status pesanan dikirim melalui Socket.IO; status pesanan memiliki polling API sebagai cadangan.
 - Proxy API tersedia di server development Vite.
 - PWA menyimpan app shell; menu dan status pesanan tetap membutuhkan API aktif.
 

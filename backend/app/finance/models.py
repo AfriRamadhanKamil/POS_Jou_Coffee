@@ -1,10 +1,10 @@
 from sqlalchemy import Column, String, Numeric, Text, ForeignKey, DateTime
 from sqlalchemy.orm import relationship
 from app.extensions import db
-from app.common.models import SyncBaseModel, get_utc_now
+from app.common.models import OutletScopedModel, SyncBaseModel, get_utc_now
 
 
-class ExpenseCategory(SyncBaseModel):
+class ExpenseCategory(OutletScopedModel, SyncBaseModel):
     __tablename__ = "expense_categories"
 
     name = Column(String(100), nullable=False)
@@ -13,7 +13,7 @@ class ExpenseCategory(SyncBaseModel):
     expenses = relationship("Expense", back_populates="category")
 
 
-class Expense(SyncBaseModel):
+class Expense(OutletScopedModel, SyncBaseModel):
     __tablename__ = "expenses"
 
     category_id = Column(String(36), ForeignKey("expense_categories.id"), nullable=True, index=True)
@@ -31,7 +31,7 @@ class Expense(SyncBaseModel):
     shift = relationship("CashShift", back_populates="expenses")
 
 
-class CashShift(SyncBaseModel):
+class CashShift(OutletScopedModel, SyncBaseModel):
     __tablename__ = "cash_shifts"
 
     user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
@@ -51,7 +51,7 @@ class CashShift(SyncBaseModel):
     expenses = relationship("Expense", back_populates="shift")
 
 
-class CashMovement(SyncBaseModel):
+class CashMovement(OutletScopedModel, SyncBaseModel):
     __tablename__ = "cash_movements"
 
     shift_id = Column(String(36), ForeignKey("cash_shifts.id"), nullable=False, index=True)
@@ -63,7 +63,7 @@ class CashMovement(SyncBaseModel):
     shift = relationship("CashShift", back_populates="movements")
 
 
-class FundTransfer(SyncBaseModel):
+class FundTransfer(OutletScopedModel, SyncBaseModel):
     __tablename__ = "fund_transfers"
 
     transfer_date = Column(DateTime, default=get_utc_now, nullable=False)
@@ -74,7 +74,7 @@ class FundTransfer(SyncBaseModel):
     idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
 
 
-class FundAddition(SyncBaseModel):
+class FundAddition(OutletScopedModel, SyncBaseModel):
     __tablename__ = "fund_additions"
 
     addition_date = Column(DateTime, default=get_utc_now, nullable=False)

@@ -7,11 +7,12 @@ from sqlalchemy.exc import IntegrityError
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from app.extensions import db, socketio
 from app.common.response import api_response, error_response
+from app.common.date_ranges import parse_report_period, serialize_utc_datetime
 from app.common.auth import role_required, verify_password, ALL_ROLES, ROLE_ADMIN, ROLE_SUPER_ADMIN
 from app.auth.models import User, AuditLog
 from app.catalog.models import Menu, MenuVariant, Modifier, SalesChannel, MenuChannelPrice
 from app.orders.models import (
-    Order, OrderItem, OrderItemModifier, Payment, OrderStatusLog, Table,
+    Order, OrderItem, OrderItemModifier, Payment, OrderStatusLog, ReceiptTemplate, Table,
     STATUS_AWAITING_PAYMENT, STATUS_PENDING_APPROVAL, STATUS_APPROVED,
     STATUS_PREPARING, STATUS_READY, STATUS_COMPLETED, STATUS_REJECTED,
     STATUS_EXPIRED, STATUS_CANCELLED,
@@ -26,6 +27,23 @@ from app.inventory.services import (
 
 orders_bp = Blueprint("orders", __name__, url_prefix="/api/v1/orders")
 
+_DEFAULT_RECEIPT_TEMPLATE = {
+    "store_name": "JOU COFFEE",
+    "address": "",
+    "phone": "",
+    "header_text": "",
+    "footer_text": "",
+    "additional_note": "",
+}
+_RECEIPT_TEMPLATE_LIMITS = {
+    "store_name": 100,
+    "address": 255,
+    "phone": 32,
+    "header_text": 500,
+    "footer_text": 500,
+    "additional_note": 500,
+}
+
 
 def _parse_decimal(value, default):
     try:
@@ -35,11 +53,75 @@ def _parse_decimal(value, default):
     return result if result.is_finite() else None
 
 
+def _receipt_template_data(template=None):
+    if template is None:
+        return dict(_DEFAULT_RECEIPT_TEMPLATE)
+    return {
+        key: getattr(template, key)
+        for key in _DEFAULT_RECEIPT_TEMPLATE
+    }
+
+
+@orders_bp.route("/receipt-template", methods=["GET"])
+@jwt_required()
+@role_required(*ALL_ROLES)
+def get_receipt_template():
+    template = ReceiptTemplate.query_active().first()
+    return api_response(_receipt_template_data(template))
+
+
+@orders_bp.route("/receipt-template", methods=["PUT"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def update_receipt_template():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Data template struk tidak valid", 400)
+    if set(data) - set(_DEFAULT_RECEIPT_TEMPLATE):
+        return error_response("Data template struk berisi kolom tidak dikenal", 400)
+
+    updates = {}
+    for key, value in data.items():
+        if not isinstance(value, str):
+            return error_response(f"{key} harus berupa teks", 400)
+        value = value.strip()
+        if len(value) > _RECEIPT_TEMPLATE_LIMITS[key]:
+            return error_response(
+                f"{key} maksimal {_RECEIPT_TEMPLATE_LIMITS[key]} karakter",
+                400,
+            )
+        if key == "store_name" and not value:
+            return error_response("Nama toko wajib diisi", 400)
+        updates[key] = value
+    if not updates:
+        return error_response("Tidak ada pengaturan struk yang diperbarui", 400)
+
+    template = ReceiptTemplate.query_active().first()
+    if template is None:
+        template = ReceiptTemplate(
+            **_DEFAULT_RECEIPT_TEMPLATE,
+            created_by=get_jwt_identity(),
+        )
+        db.session.add(template)
+    for key, value in updates.items():
+        setattr(template, key, value)
+    db.session.commit()
+    return api_response(
+        _receipt_template_data(template),
+        "Tampilan struk berhasil disimpan",
+    )
+
+
 def _order_response_data(order):
     return {
         "id": order.id,
         "order_no": order.order_no,
         "status": order.status,
+        "order_type": order.order_type,
+        "table_number": (
+            order.table_number
+            or (order.table.table_number if order.table else None)
+        ),
         "total": float(order.total)
     }
 
@@ -61,10 +143,18 @@ def _serialize_order(order):
         "source": order.source,
         "order_type": order.order_type,
         "customer_name": order.customer_name,
+        "customer_phone": order.customer_phone,
+        "table_number": (
+            order.table_number
+            or (order.table.table_number if order.table else None)
+        ),
         "payment_status": order.payment_status,
         "subtotal": float(order.subtotal),
         "discount": float(order.discount),
-        "created_at": order.created_at.isoformat() if order.created_at else None,
+        "created_at": (
+            serialize_utc_datetime(order.created_at)
+            if order.created_at else None
+        ),
         "items": [{
             "id": item.id,
             "menu_id": item.menu_id,
@@ -181,9 +271,21 @@ def create_order():
             )
         source = SOURCE_ONLINE
     table_id = data.get("table_id")
+    table_number = data.get("table_number")
+    if table_number is not None:
+        if not isinstance(table_number, str) or not table_number.strip():
+            return error_response("Nomor meja tidak valid", 400)
+        table_number = table_number.strip()
+        if len(table_number) > 50:
+            return error_response("Nomor meja maksimal 50 karakter", 400)
     customer_name = str(data.get("customer_name") or "").strip()
     if not customer_name or len(customer_name) > 100:
         return error_response("Nama pelanggan wajib diisi (maksimal 100 karakter)", 400)
+    customer_phone = data.get("customer_phone")
+    if customer_phone is not None:
+        if not isinstance(customer_phone, str) or len(customer_phone.strip()) > 32:
+            return error_response("Nomor HP maksimal 32 karakter", 400)
+        customer_phone = customer_phone.strip() or None
     shift_id = data.get("shift_id")
     items_data = data.get("items", [])
 
@@ -302,6 +404,7 @@ def create_order():
             unit_price=unit_price,
             discount=item_discount,
             subtotal=item_subtotal,
+            hpp_at_transaction=calculate_menu_cogs(menu.id, temperature_type),
             notes=it.get("notes")
         )
 
@@ -396,6 +499,7 @@ def create_order():
         source=source,
         order_type=order_type,
         table_id=table_id,
+        table_number=table_number,
         channel_id=channel_id,
         external_order_id=external_order_id,
         status=initial_status,
@@ -405,6 +509,7 @@ def create_order():
         platform_commission=platform_commission,
         total=total,
         customer_name=customer_name,
+        customer_phone=customer_phone,
         shift_id=shift_id,
         approved_by=user_id if initial_status == STATUS_APPROVED else None,
         approved_at=datetime.now(timezone.utc) if initial_status == STATUS_APPROVED else None,
@@ -588,6 +693,8 @@ def add_payment(order_id):
     order = db.session.get(Order, order_id)
     if not order:
         return error_response("Order tidak ditemukan", 404)
+    if order.source == SOURCE_QR and order.status != STATUS_PENDING_APPROVAL:
+        return error_response("Pesanan QR tidak menunggu pembayaran kasir", 409)
 
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -769,9 +876,14 @@ def list_pending_approval():
         "order_no": o.order_no,
         "order_type": o.order_type,
         "customer_name": o.customer_name,
-        "table_number": o.table.table_number if o.table else None,
+        "customer_phone": o.customer_phone,
+        "table_number": (
+            o.table_number or (o.table.table_number if o.table else None)
+        ),
         "total": float(o.total),
-        "created_at": o.created_at.isoformat() if o.created_at else None,
+        "payment_status": o.payment_status,
+        "payment_method": o.payments[-1].payment_method if o.payments else None,
+        "created_at": serialize_utc_datetime(o.created_at),
         "items": [{
             "item_name": item.item_name,
             "quantity": float(item.quantity),
@@ -798,6 +910,8 @@ def approve_order(order_id):
 
     if order.status != STATUS_PENDING_APPROVAL:
         return error_response(f"Order sudah dalam status {order.status}", 409)
+    if order.source == SOURCE_QR and order.payment_status != PAYMENT_PAID:
+        return error_response("Pesanan QR harus dibayar di kasir sebelum diterima", 409)
 
     order.status = STATUS_APPROVED
     order.approved_by = user_id
@@ -845,6 +959,8 @@ def reject_order(order_id):
 
     if order.status != STATUS_PENDING_APPROVAL:
         return error_response(f"Order sudah dalam status {order.status}", 409)
+    if order.source == SOURCE_QR and order.payment_status == PAYMENT_PAID:
+        return error_response("Pesanan QR yang sudah dibayar tidak dapat ditolak", 409)
 
     order.status = STATUS_REJECTED
     order.rejection_reason = reason
@@ -1005,10 +1121,19 @@ def reset_sales_v3():
     if not approved_by:
         return error_response("PIN Admin tidak valid", 401)
     query = Order.query.filter(Order.deleted_at.is_(None))
-    if data.get("start_date"):
-        query = query.filter(Order.created_at >= datetime.fromisoformat(str(data["start_date"])).replace(tzinfo=timezone.utc))
-    if data.get("end_date"):
-        query = query.filter(Order.created_at < datetime.fromisoformat(str(data["end_date"])).replace(tzinfo=timezone.utc) + timedelta(days=1))
+    try:
+        start, end = parse_report_period(
+            data.get("start_date"),
+            data.get("end_date"),
+            data.get("start_datetime"),
+            data.get("end_datetime"),
+        )
+    except ValueError as error:
+        return error_response(str(error), 400)
+    if start:
+        query = query.filter(Order.created_at >= start)
+    if end:
+        query = query.filter(Order.created_at < end)
     count = 0
     for order in query.all():
         if order.status in {STATUS_APPROVED, STATUS_PREPARING, STATUS_READY, STATUS_COMPLETED}:

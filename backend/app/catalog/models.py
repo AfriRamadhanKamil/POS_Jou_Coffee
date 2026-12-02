@@ -1,10 +1,12 @@
-from sqlalchemy import Column, String, Boolean, Integer, Numeric, Text, ForeignKey
+from sqlalchemy import (
+    Column, String, Boolean, Integer, Numeric, Text, ForeignKey, UniqueConstraint
+)
 from sqlalchemy.orm import relationship
 from app.extensions import db
-from app.common.models import SyncBaseModel
+from app.common.models import OutletScopedModel, SyncBaseModel
 
 
-class Category(SyncBaseModel):
+class Category(OutletScopedModel, SyncBaseModel):
     __tablename__ = "categories"
 
     name = Column(String(100), nullable=False)
@@ -14,11 +16,14 @@ class Category(SyncBaseModel):
     menus = relationship("Menu", back_populates="category", cascade="all, delete-orphan")
 
 
-class Menu(SyncBaseModel):
+class Menu(OutletScopedModel, SyncBaseModel):
     __tablename__ = "menus"
+    __table_args__ = (
+        UniqueConstraint("outlet_id", "menu_code", name="uq_menu_outlet_code"),
+    )
 
     category_id = Column(String(36), ForeignKey("categories.id"), nullable=False, index=True)
-    menu_code = Column(String(50), unique=True, nullable=True, index=True)
+    menu_code = Column(String(50), nullable=True)
     name = Column(String(150), nullable=False)
     description = Column(Text, nullable=True)
     temperature_type = Column(String(20), default="PILIHAN", nullable=False)
@@ -34,7 +39,7 @@ class Menu(SyncBaseModel):
     channel_prices = relationship("MenuChannelPrice", back_populates="menu", cascade="all, delete-orphan")
 
 
-class PricingSetting(SyncBaseModel):
+class PricingSetting(OutletScopedModel, SyncBaseModel):
     __tablename__ = "pricing_settings"
 
     auto_price_enabled = Column(Boolean, default=False, nullable=False)
@@ -42,7 +47,7 @@ class PricingSetting(SyncBaseModel):
     rounding = Column(String(20), default="100", nullable=False)
 
 
-class MenuVariant(SyncBaseModel):
+class MenuVariant(OutletScopedModel, SyncBaseModel):
     __tablename__ = "menu_variants"
 
     menu_id = Column(String(36), ForeignKey("menus.id"), nullable=False, index=True)
@@ -53,7 +58,7 @@ class MenuVariant(SyncBaseModel):
     menu = relationship("Menu", back_populates="variants")
 
 
-class ModifierGroup(SyncBaseModel):
+class ModifierGroup(OutletScopedModel, SyncBaseModel):
     __tablename__ = "modifier_groups"
 
     name = Column(String(100), nullable=False)  # e.g., Sugar Level, Topping, Dairy Choice
@@ -64,7 +69,7 @@ class ModifierGroup(SyncBaseModel):
     modifiers = relationship("Modifier", back_populates="group", cascade="all, delete-orphan")
 
 
-class Modifier(SyncBaseModel):
+class Modifier(OutletScopedModel, SyncBaseModel):
     __tablename__ = "modifiers"
 
     group_id = Column(String(36), ForeignKey("modifier_groups.id"), nullable=False, index=True)
@@ -75,18 +80,22 @@ class Modifier(SyncBaseModel):
     group = relationship("ModifierGroup", back_populates="modifiers")
 
 
-class SalesChannel(SyncBaseModel):
+class SalesChannel(OutletScopedModel, SyncBaseModel):
     __tablename__ = "sales_channels"
+    __table_args__ = (
+        UniqueConstraint("outlet_id", "code", name="uq_sales_channel_outlet_code"),
+    )
 
     name = Column(String(100), nullable=False)  # e.g., Dine In, Take Away, GoFood, GrabFood, ShopeeFood
-    code = Column(String(50), unique=True, nullable=False)
+    code = Column(String(50), nullable=False)
     commission_percent = Column(Numeric(5, 2), default=0.00, nullable=False)
+    delivery_url = Column(String(2048), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
 
     channel_prices = relationship("MenuChannelPrice", back_populates="channel", cascade="all, delete-orphan")
 
 
-class MenuChannelPrice(SyncBaseModel):
+class MenuChannelPrice(OutletScopedModel, SyncBaseModel):
     __tablename__ = "menu_channel_prices"
 
     menu_id = Column(String(36), ForeignKey("menus.id"), nullable=False, index=True)

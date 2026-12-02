@@ -1,6 +1,6 @@
 from functools import wraps
-from flask import jsonify
-from flask_jwt_extended import get_jwt, verify_jwt_in_request
+from flask import g, jsonify, request
+from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
 from werkzeug.security import generate_password_hash, check_password_hash
 
 try:
@@ -61,7 +61,45 @@ def role_required(*allowed_roles):
                     "message": f"Forbidden: requires role '{', '.join(allowed_roles)}'",
                     "data": None
                 }), 403
+            outlet_error = _bind_request_outlet(claims)
+            if outlet_error:
+                return outlet_error
             return fn(*args, **kwargs)
         return decorator
     return wrapper
+
+
+def _bind_request_outlet(claims):
+    from app.auth.models import User
+    from app.common.models import DEFAULT_OUTLET_ID, Outlet
+    from app.common.response import error_response
+    from app.extensions import db
+
+    user = db.session.get(User, get_jwt_identity())
+    if not user or user.deleted_at is not None or not user.is_active:
+        return error_response("Akun tidak aktif atau tidak ditemukan", 401)
+
+    requested_outlet_id = request.headers.get("X-Outlet-ID")
+    if user.role == ROLE_SUPER_ADMIN:
+        outlet_id = (
+            requested_outlet_id
+            or claims.get("outlet_id")
+            or user.outlet_id
+            or DEFAULT_OUTLET_ID
+        )
+    else:
+        outlet_id = user.outlet_id
+        if requested_outlet_id and requested_outlet_id != outlet_id:
+            return error_response("Akun tidak memiliki akses ke outlet tersebut", 403)
+
+    outlet = Outlet.query_active().filter_by(
+        id=outlet_id,
+        is_active=True,
+    ).first()
+    if not outlet:
+        return error_response("Outlet tidak ditemukan atau tidak aktif", 403)
+
+    g.outlet_id = outlet.id
+    g.outlet_name = outlet.name
+    return None
 

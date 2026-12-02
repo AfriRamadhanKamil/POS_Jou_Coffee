@@ -520,11 +520,235 @@ class PendingOrdersCompanion extends UpdateCompanion<PendingOrder> {
   }
 }
 
+class $CachedReceiptTemplatesTable extends CachedReceiptTemplates
+    with TableInfo<$CachedReceiptTemplatesTable, CachedReceiptTemplate> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $CachedReceiptTemplatesTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _outletIdMeta = const VerificationMeta(
+    'outletId',
+  );
+  @override
+  late final GeneratedColumn<String> outletId = GeneratedColumn<String>(
+    'outlet_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _payloadMeta = const VerificationMeta(
+    'payload',
+  );
+  @override
+  late final GeneratedColumn<String> payload = GeneratedColumn<String>(
+    'payload',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [outletId, payload];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'cached_receipt_templates';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<CachedReceiptTemplate> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('outlet_id')) {
+      context.handle(
+        _outletIdMeta,
+        outletId.isAcceptableOrUnknown(data['outlet_id']!, _outletIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_outletIdMeta);
+    }
+    if (data.containsKey('payload')) {
+      context.handle(
+        _payloadMeta,
+        payload.isAcceptableOrUnknown(data['payload']!, _payloadMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_payloadMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {outletId};
+  @override
+  CachedReceiptTemplate map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return CachedReceiptTemplate(
+      outletId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}outlet_id'],
+      )!,
+      payload: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}payload'],
+      )!,
+    );
+  }
+
+  @override
+  $CachedReceiptTemplatesTable createAlias(String alias) {
+    return $CachedReceiptTemplatesTable(attachedDatabase, alias);
+  }
+}
+
+class CachedReceiptTemplate extends DataClass
+    implements Insertable<CachedReceiptTemplate> {
+  final String outletId;
+  final String payload;
+  const CachedReceiptTemplate({required this.outletId, required this.payload});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['outlet_id'] = Variable<String>(outletId);
+    map['payload'] = Variable<String>(payload);
+    return map;
+  }
+
+  CachedReceiptTemplatesCompanion toCompanion(bool nullToAbsent) {
+    return CachedReceiptTemplatesCompanion(
+      outletId: Value(outletId),
+      payload: Value(payload),
+    );
+  }
+
+  factory CachedReceiptTemplate.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return CachedReceiptTemplate(
+      outletId: serializer.fromJson<String>(json['outletId']),
+      payload: serializer.fromJson<String>(json['payload']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'outletId': serializer.toJson<String>(outletId),
+      'payload': serializer.toJson<String>(payload),
+    };
+  }
+
+  CachedReceiptTemplate copyWith({String? outletId, String? payload}) =>
+      CachedReceiptTemplate(
+        outletId: outletId ?? this.outletId,
+        payload: payload ?? this.payload,
+      );
+  CachedReceiptTemplate copyWithCompanion(
+    CachedReceiptTemplatesCompanion data,
+  ) {
+    return CachedReceiptTemplate(
+      outletId: data.outletId.present ? data.outletId.value : this.outletId,
+      payload: data.payload.present ? data.payload.value : this.payload,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('CachedReceiptTemplate(')
+          ..write('outletId: $outletId, ')
+          ..write('payload: $payload')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(outletId, payload);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is CachedReceiptTemplate &&
+          other.outletId == this.outletId &&
+          other.payload == this.payload);
+}
+
+class CachedReceiptTemplatesCompanion
+    extends UpdateCompanion<CachedReceiptTemplate> {
+  final Value<String> outletId;
+  final Value<String> payload;
+  final Value<int> rowid;
+  const CachedReceiptTemplatesCompanion({
+    this.outletId = const Value.absent(),
+    this.payload = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  CachedReceiptTemplatesCompanion.insert({
+    required String outletId,
+    required String payload,
+    this.rowid = const Value.absent(),
+  }) : outletId = Value(outletId),
+       payload = Value(payload);
+  static Insertable<CachedReceiptTemplate> custom({
+    Expression<String>? outletId,
+    Expression<String>? payload,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (outletId != null) 'outlet_id': outletId,
+      if (payload != null) 'payload': payload,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  CachedReceiptTemplatesCompanion copyWith({
+    Value<String>? outletId,
+    Value<String>? payload,
+    Value<int>? rowid,
+  }) {
+    return CachedReceiptTemplatesCompanion(
+      outletId: outletId ?? this.outletId,
+      payload: payload ?? this.payload,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (outletId.present) {
+      map['outlet_id'] = Variable<String>(outletId.value);
+    }
+    if (payload.present) {
+      map['payload'] = Variable<String>(payload.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('CachedReceiptTemplatesCompanion(')
+          ..write('outletId: $outletId, ')
+          ..write('payload: $payload, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$AppDatabase extends GeneratedDatabase {
   _$AppDatabase(QueryExecutor e) : super(e);
   $AppDatabaseManager get managers => $AppDatabaseManager(this);
   late final $CachedCatalogsTable cachedCatalogs = $CachedCatalogsTable(this);
   late final $PendingOrdersTable pendingOrders = $PendingOrdersTable(this);
+  late final $CachedReceiptTemplatesTable cachedReceiptTemplates =
+      $CachedReceiptTemplatesTable(this);
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -532,6 +756,7 @@ abstract class _$AppDatabase extends GeneratedDatabase {
   List<DatabaseSchemaEntity> get allSchemaEntities => [
     cachedCatalogs,
     pendingOrders,
+    cachedReceiptTemplates,
   ];
 }
 
@@ -863,6 +1088,180 @@ typedef $$PendingOrdersTableProcessedTableManager =
       PendingOrder,
       PrefetchHooks Function()
     >;
+typedef $$CachedReceiptTemplatesTableCreateCompanionBuilder =
+    CachedReceiptTemplatesCompanion Function({
+      required String outletId,
+      required String payload,
+      Value<int> rowid,
+    });
+typedef $$CachedReceiptTemplatesTableUpdateCompanionBuilder =
+    CachedReceiptTemplatesCompanion Function({
+      Value<String> outletId,
+      Value<String> payload,
+      Value<int> rowid,
+    });
+
+class $$CachedReceiptTemplatesTableFilterComposer
+    extends Composer<_$AppDatabase, $CachedReceiptTemplatesTable> {
+  $$CachedReceiptTemplatesTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get outletId => $composableBuilder(
+    column: $table.outletId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get payload => $composableBuilder(
+    column: $table.payload,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$CachedReceiptTemplatesTableOrderingComposer
+    extends Composer<_$AppDatabase, $CachedReceiptTemplatesTable> {
+  $$CachedReceiptTemplatesTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get outletId => $composableBuilder(
+    column: $table.outletId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get payload => $composableBuilder(
+    column: $table.payload,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$CachedReceiptTemplatesTableAnnotationComposer
+    extends Composer<_$AppDatabase, $CachedReceiptTemplatesTable> {
+  $$CachedReceiptTemplatesTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get outletId =>
+      $composableBuilder(column: $table.outletId, builder: (column) => column);
+
+  GeneratedColumn<String> get payload =>
+      $composableBuilder(column: $table.payload, builder: (column) => column);
+}
+
+class $$CachedReceiptTemplatesTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $CachedReceiptTemplatesTable,
+          CachedReceiptTemplate,
+          $$CachedReceiptTemplatesTableFilterComposer,
+          $$CachedReceiptTemplatesTableOrderingComposer,
+          $$CachedReceiptTemplatesTableAnnotationComposer,
+          $$CachedReceiptTemplatesTableCreateCompanionBuilder,
+          $$CachedReceiptTemplatesTableUpdateCompanionBuilder,
+          (
+            CachedReceiptTemplate,
+            BaseReferences<
+              _$AppDatabase,
+              $CachedReceiptTemplatesTable,
+              CachedReceiptTemplate
+            >,
+          ),
+          CachedReceiptTemplate,
+          PrefetchHooks Function()
+        > {
+  $$CachedReceiptTemplatesTableTableManager(
+    _$AppDatabase db,
+    $CachedReceiptTemplatesTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$CachedReceiptTemplatesTableFilterComposer(
+                $db: db,
+                $table: table,
+              ),
+          createOrderingComposer: () =>
+              $$CachedReceiptTemplatesTableOrderingComposer(
+                $db: db,
+                $table: table,
+              ),
+          createComputedFieldComposer: () =>
+              $$CachedReceiptTemplatesTableAnnotationComposer(
+                $db: db,
+                $table: table,
+              ),
+          updateCompanionCallback:
+              ({
+                Value<String> outletId = const Value.absent(),
+                Value<String> payload = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => CachedReceiptTemplatesCompanion(
+                outletId: outletId,
+                payload: payload,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required String outletId,
+                required String payload,
+                Value<int> rowid = const Value.absent(),
+              }) => CachedReceiptTemplatesCompanion.insert(
+                outletId: outletId,
+                payload: payload,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<
+                    $CachedReceiptTemplatesTable,
+                    CachedReceiptTemplate
+                  >(table),
+                  BaseReferences<
+                    _$AppDatabase,
+                    $CachedReceiptTemplatesTable,
+                    CachedReceiptTemplate
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$CachedReceiptTemplatesTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $CachedReceiptTemplatesTable,
+      CachedReceiptTemplate,
+      $$CachedReceiptTemplatesTableFilterComposer,
+      $$CachedReceiptTemplatesTableOrderingComposer,
+      $$CachedReceiptTemplatesTableAnnotationComposer,
+      $$CachedReceiptTemplatesTableCreateCompanionBuilder,
+      $$CachedReceiptTemplatesTableUpdateCompanionBuilder,
+      (
+        CachedReceiptTemplate,
+        BaseReferences<
+          _$AppDatabase,
+          $CachedReceiptTemplatesTable,
+          CachedReceiptTemplate
+        >,
+      ),
+      CachedReceiptTemplate,
+      PrefetchHooks Function()
+    >;
 
 class $AppDatabaseManager {
   final _$AppDatabase _db;
@@ -871,4 +1270,9 @@ class $AppDatabaseManager {
       $$CachedCatalogsTableTableManager(_db, _db.cachedCatalogs);
   $$PendingOrdersTableTableManager get pendingOrders =>
       $$PendingOrdersTableTableManager(_db, _db.pendingOrders);
+  $$CachedReceiptTemplatesTableTableManager get cachedReceiptTemplates =>
+      $$CachedReceiptTemplatesTableTableManager(
+        _db,
+        _db.cachedReceiptTemplates,
+      );
 }

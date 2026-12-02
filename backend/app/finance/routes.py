@@ -7,6 +7,7 @@ from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
 from sqlalchemy.exc import IntegrityError
 from app.extensions import db
 from app.common.response import api_response, error_response
+from app.common.date_ranges import parse_report_period, serialize_utc_datetime
 from app.common.auth import (
     role_required, ALL_ROLES, ROLE_KASIR, ROLE_ADMIN, ROLE_SUPER_ADMIN
 )
@@ -572,19 +573,28 @@ def list_expenses_v3():
     if expense_type in {"UMUM", "BAHAN_BAKU"}:
         query = query.filter(Expense.expense_type == expense_type)
     try:
-        if start_date:
-            query = query.filter(Expense.expense_date >= datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc))
-        if end_date:
-            query = query.filter(Expense.expense_date < datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1))
-    except ValueError:
-        return error_response("Tanggal harus menggunakan format YYYY-MM-DD", 400)
+        start, end = parse_report_period(
+            start_date,
+            end_date,
+            request.args.get("start_datetime"),
+            request.args.get("end_datetime"),
+        )
+    except ValueError as error:
+        return error_response(str(error), 400)
+    if start:
+        query = query.filter(Expense.expense_date >= start)
+    if end:
+        query = query.filter(Expense.expense_date < end)
     expenses = query.order_by(Expense.expense_date.desc()).all()
     total = sum((expense.amount for expense in expenses), Decimal("0.00"))
     return api_response({
         "total": float(total),
         "items": [{
             "id": expense.id,
-            "expense_date": expense.expense_date.isoformat() if expense.expense_date else None,
+            "expense_date": (
+                serialize_utc_datetime(expense.expense_date)
+                if expense.expense_date else None
+            ),
             "name": expense.name,
             "username": expense.user.name if getattr(expense, "user", None) else None,
             "expense_type": expense.expense_type,
@@ -639,6 +649,47 @@ def create_expense_v3():
     return api_response({"id": expense.id}, "Pengeluaran dicatat", 201)
 
 
+@finance_bp.route("/v3/expenses/<expense_id>", methods=["PATCH"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def update_expense_v3(expense_id):
+    expense = Expense.query_active().filter_by(id=expense_id).first()
+    if not expense:
+        return error_response("Pengeluaran tidak ditemukan", 404)
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Request pengeluaran harus berupa objek JSON", 400)
+    if "name" in data:
+        name = data["name"]
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 150:
+            return error_response("Nama pengeluaran wajib diisi", 400)
+        expense.name = name.strip()
+    if "expense_type" in data:
+        expense_type = str(data["expense_type"]).upper()
+        if expense_type not in {"UMUM", "BAHAN_BAKU"}:
+            return error_response("Tipe pengeluaran tidak valid", 400)
+        expense.expense_type = expense_type
+    if "fund" in data:
+        fund = str(data["fund"]).upper()
+        if fund not in {"CASH", "QRIS"}:
+            return error_response("Sumber dana tidak valid", 400)
+        expense.fund = fund
+    if "amount" in data:
+        amount = _parse_amount(data["amount"])
+        if amount is None or amount <= 0:
+            return error_response("Jumlah pengeluaran harus lebih besar dari 0", 400)
+        expense.amount = amount
+    if "notes" in data:
+        notes = data["notes"]
+        if notes is not None and not isinstance(notes, str):
+            return error_response("Keterangan pengeluaran tidak valid", 400)
+        expense.notes = notes
+
+    db.session.commit()
+    return api_response({"id": expense.id}, "Pengeluaran diperbarui")
+
+
 @finance_bp.route("/v3/expenses/reset", methods=["POST"])
 @jwt_required()
 @role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
@@ -662,12 +713,18 @@ def reset_expenses_v3():
     end_date = data.get("end_date")
     query = Expense.query_active()
     try:
-        if start_date:
-            query = query.filter(Expense.expense_date >= datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc))
-        if end_date:
-            query = query.filter(Expense.expense_date < datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1))
-    except ValueError:
-        return error_response("Tanggal harus menggunakan format YYYY-MM-DD", 400)
+        start, end = parse_report_period(
+            start_date,
+            end_date,
+            data.get("start_datetime"),
+            data.get("end_datetime"),
+        )
+    except ValueError as error:
+        return error_response(str(error), 400)
+    if start:
+        query = query.filter(Expense.expense_date >= start)
+    if end:
+        query = query.filter(Expense.expense_date < end)
     count = 0
     for expense in query.all():
         expense.soft_delete()
@@ -781,12 +838,14 @@ def summary_cash_v3():
     transfer_query = FundTransfer.query_active()
     addition_query = FundAddition.query_active()
     try:
-        start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc) if start_date else None
-        end = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc) if end_date else None
-        if end:
-            end = end + timedelta(days=1)
-    except ValueError:
-        return error_response("Tanggal harus menggunakan format YYYY-MM-DD", 400)
+        start, end = parse_report_period(
+            start_date,
+            end_date,
+            request.args.get("start_datetime"),
+            request.args.get("end_datetime"),
+        )
+    except ValueError as error:
+        return error_response(str(error), 400)
     if start:
         orders_query = orders_query.filter(Order.created_at >= start)
         expenses_query = expenses_query.filter(Expense.expense_date >= start)

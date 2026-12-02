@@ -6,6 +6,7 @@ from sqlalchemy import func, extract
 from app.extensions import db
 from app.common.response import api_response, error_response
 from app.common.auth import role_required, ALL_ROLES, ROLE_ADMIN, ROLE_SUPER_ADMIN
+from app.common.date_ranges import parse_report_period, serialize_utc_datetime
 from app.orders.models import (
     Order, OrderItem, Payment,
     STATUS_APPROVED, STATUS_PREPARING, STATUS_READY, STATUS_COMPLETED
@@ -126,12 +127,14 @@ def sales_items_v3():
         Order.status.in_(VALID_REPORT_STATUSES),
     )
     try:
-        start = datetime.strptime(start_date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc) if start_date_str else None
-        end = datetime.strptime(end_date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc) if end_date_str else None
-        if end:
-            end = end + timedelta(days=1)
-    except ValueError:
-        return error_response("Tanggal harus menggunakan format YYYY-MM-DD", 400)
+        start, end = parse_report_period(
+            start_date_str,
+            end_date_str,
+            request.args.get("start_datetime"),
+            request.args.get("end_datetime"),
+        )
+    except ValueError as error:
+        return error_response(str(error), 400)
     if start:
         query = query.filter(Order.created_at >= start)
     if end:
@@ -166,7 +169,10 @@ def sales_items_v3():
             rows.append({
                 "order_id": order.id,
                 "tanggal": order.created_at.date().isoformat() if order.created_at else None,
-                "waktu": order.created_at.isoformat() if order.created_at else None,
+                "waktu": (
+                    serialize_utc_datetime(order.created_at)
+                    if order.created_at else None
+                ),
                 "invoice": order.order_no,
                 "menu": item.item_name,
                 "qty": float(item.quantity),
@@ -341,12 +347,14 @@ def get_profit_report():
 
 def _report_period_query(query, start_date_str, end_date_str):
     try:
-        start = datetime.strptime(start_date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc) if start_date_str else None
-        end = datetime.strptime(end_date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc) if end_date_str else None
-        if end:
-            end = end + timedelta(days=1)
-    except (TypeError, ValueError):
-        return None, "Tanggal harus menggunakan format YYYY-MM-DD"
+        start, end = parse_report_period(
+            start_date_str,
+            end_date_str,
+            request.args.get("start_datetime"),
+            request.args.get("end_datetime"),
+        )
+    except ValueError as error:
+        return None, str(error)
     if start:
         query = query.filter(Order.created_at >= start)
     if end:
@@ -384,6 +392,7 @@ def sales_summary_v3():
     hot_items = Decimal("0.00")
     iced_items = Decimal("0.00")
     menu_totals = {}
+    menu_quantities = {}
     customer_totals = {}
     for order in orders:
         customer_key = " ".join((order.customer_name or "").strip().lower().split())
@@ -397,6 +406,9 @@ def sales_summary_v3():
             total_hpp += item.hpp_at_transaction * quantity
             item_sales = item.subtotal
             menu_totals[item.item_name] = menu_totals.get(item.item_name, Decimal("0.00")) + item_sales
+            menu_quantities[item.item_name] = menu_quantities.get(
+                item.item_name, Decimal("0.00")
+            ) + quantity
             if item.temperature_type == "HOT":
                 hot_items += quantity
                 hot_sales += item_sales
@@ -404,7 +416,11 @@ def sales_summary_v3():
                 iced_items += quantity
                 iced_sales += item_sales
     top_menus = [
-        {"name": name, "sales": float(sales)}
+        {
+            "name": name,
+            "sales": float(sales),
+            "quantity": float(menu_quantities[name]),
+        }
         for name, sales in sorted(
             menu_totals.items(),
             key=lambda entry: entry[1],

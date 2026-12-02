@@ -3,11 +3,16 @@ from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from urllib.parse import quote
 from flask import Blueprint, request, current_app
+from flask_jwt_extended import jwt_required
 from flask_limiter.util import get_remote_address
 from sqlalchemy.exc import IntegrityError
 from app.extensions import db, limiter, socketio
 from app.common.response import api_response, error_response
-from app.catalog.models import Category, Menu, MenuVariant, Modifier, ModifierGroup
+from app.common.outlet_scope import set_public_outlet_scope
+from app.common.auth import role_required, ROLE_KASIR, ROLE_ADMIN, ROLE_SUPER_ADMIN
+from app.catalog.models import (
+    Category, Menu, MenuVariant, Modifier, ModifierGroup, SalesChannel
+)
 from app.orders.models import (
     Table, Order, OrderItem, OrderItemModifier, Payment, OrderStatusLog,
     STATUS_AWAITING_PAYMENT, STATUS_PENDING_APPROVAL, STATUS_APPROVED,
@@ -53,28 +58,32 @@ def _midtrans_qr_image_data(action_url):
     return _get_payment_gateway().qr_image_data(action_url)
 
 
-def verify_table_token(token: str) -> Table:
-    """Verifies table token against registered active tables."""
-    return Table.query_active().filter_by(qr_token=token, is_active=True).first()
+def verify_qr_menu_token(token: str) -> Table:
+    """Verifies a QR Menu token against its active outlet record."""
+    table = Table.query_active().filter_by(
+        qr_token=token,
+        is_active=True,
+    ).first()
+    if table:
+        set_public_outlet_scope(table.outlet_id)
+    return table
 
 
 # ==================== GET MENU VIA QR ====================
 
 @public_bp.route("/qr/<token>/menu", methods=["GET"])
 def get_qr_menu(token):
-    table = verify_table_token(token)
+    table = verify_qr_menu_token(token)
     if not table:
-        return error_response("QR meja tidak valid atau meja tidak aktif", 404)
+        return error_response("QR Menu tidak valid atau tidak aktif", 404)
 
     categories = Category.query_active().filter_by(is_active=True).order_by(Category.sort_order).all()
     modifier_groups = ModifierGroup.query_active().all()
+    delivery_channels = SalesChannel.query_active().filter_by(
+        is_active=True
+    ).all()
 
     catalog_data = {
-        "table": {
-            "id": table.id,
-            "number": table.table_number,
-            "name": table.name
-        },
         "categories": [{
             "id": c.id,
             "name": c.name,
@@ -103,7 +112,12 @@ def get_qr_menu(token):
                 "name": mod.name,
                 "price": float(mod.price)
             } for mod in mg.modifiers if mod.deleted_at is None and mod.is_active]
-        } for mg in modifier_groups]
+        } for mg in modifier_groups],
+        "delivery_channels": [{
+            "id": channel.id,
+            "name": channel.name,
+            "url": channel.delivery_url
+        } for channel in delivery_channels if channel.delivery_url]
     }
 
     return api_response(catalog_data)
@@ -121,9 +135,9 @@ def get_qr_menu(token):
     key_func=get_remote_address
 )
 def create_qr_order(token):
-    table = verify_table_token(token)
+    table = verify_qr_menu_token(token)
     if not table:
-        return error_response("QR meja tidak valid", 404)
+        return error_response("QR Menu tidak valid", 404)
 
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -139,7 +153,7 @@ def create_qr_order(token):
         idempotency_key = idempotency_key.strip()
         existing = Order.query.filter_by(idempotency_key=idempotency_key).first()
         if existing:
-            if existing.source != SOURCE_QR or existing.table_id != table.id:
+            if existing.source != SOURCE_QR or existing.outlet_id != table.outlet_id:
                 return error_response("Idempotency-Key sudah digunakan untuk pesanan lain", 409)
             return api_response({
                 "order_id": existing.id,
@@ -152,20 +166,29 @@ def create_qr_order(token):
             }, "Pesanan QR sudah diproses (idempotent)")
 
     customer_name = str(data.get("customer_name", "")).strip()
-    order_type = str(data.get("order_type", TYPE_DINE_IN)).upper()
+    order_type_value = data.get("order_type", TYPE_TAKE_AWAY)
+    if not isinstance(order_type_value, str):
+        return error_response("Tipe pesanan tidak valid", 400)
+    order_type = order_type_value.strip().upper()
+    if order_type not in {TYPE_DINE_IN, TYPE_TAKE_AWAY}:
+        return error_response(
+            "Pesanan delivery harus dilanjutkan melalui link channel",
+            400
+        )
     payment_method = str(data.get("payment_method", "TUNAI")).upper()
+    customer_phone = data.get("customer_phone")
     items_data = data.get("items", [])
 
-    if order_type not in {TYPE_DINE_IN, TYPE_TAKE_AWAY}:
-        return error_response("Tipe pesanan QR tidak valid", 400)
     if not customer_name:
         return error_response("Nama pelanggan wajib diisi", 400)
-    if payment_method not in {"TUNAI", "QRIS"}:
-        return error_response("Metode pembayaran tidak valid", 400)
-    if order_type == TYPE_TAKE_AWAY and not customer_name:
-        return error_response("Nama pelanggan wajib diisi untuk Take Away", 400)
+    if payment_method != "TUNAI":
+        return error_response("Pesanan QR dibayar di kasir", 400)
     if len(customer_name) > 100:
         return error_response("Nama pelanggan maksimal 100 karakter", 400)
+    if customer_phone is not None:
+        if not isinstance(customer_phone, str) or len(customer_phone.strip()) > 32:
+            return error_response("Nomor HP maksimal 32 karakter", 400)
+        customer_phone = customer_phone.strip() or None
     if not isinstance(items_data, list) or not items_data or len(items_data) > 50:
         return error_response("Pilih minimal satu menu", 400)
 
@@ -248,23 +271,20 @@ def create_qr_order(token):
     total = subtotal
     order_no = generate_order_number("QR01")
 
-    # Initial status: QRIS -> AWAITING_PAYMENT, Tunai -> PENDING_APPROVAL
-    if payment_method == "QRIS":
-        status = STATUS_AWAITING_PAYMENT
-    else:
-        status = STATUS_PENDING_APPROVAL
+    status = STATUS_PENDING_APPROVAL
 
     order = Order(
         order_no=order_no,
         source=SOURCE_QR,
         order_type=order_type,
-        table_id=table.id if order_type == TYPE_DINE_IN else None,
+        table_id=None,
         status=status,
         payment_status=PAYMENT_UNPAID,
         subtotal=subtotal,
         discount=Decimal("0.00"),
         total=total,
-        customer_name=customer_name or ("Pelanggan Meja " + table.table_number),
+        customer_name=customer_name,
+        customer_phone=customer_phone,
         created_by="CUSTOMER_QR",
         idempotency_key=idempotency_key
     )
@@ -288,7 +308,11 @@ def create_qr_order(token):
             Order.query.filter_by(idempotency_key=idempotency_key).first()
             if idempotency_key else None
         )
-        if existing and existing.source == SOURCE_QR and existing.table_id == table.id:
+        if (
+            existing
+            and existing.source == SOURCE_QR
+            and existing.outlet_id == table.outlet_id
+        ):
             return api_response({
                 "order_id": existing.id,
                 "order_no": existing.order_no,
@@ -305,8 +329,9 @@ def create_qr_order(token):
         notification = {
             "order_id": order.id,
             "order_no": order.order_no,
-            "table_number": table.table_number,
             "customer_name": order.customer_name,
+            "customer_phone": order.customer_phone,
+            "order_type": order.order_type,
             "total": float(order.total)
         }
         try:
@@ -345,7 +370,6 @@ def check_order_status(order_id):
         "status": order.status,
         "payment_status": order.payment_status,
         "customer_name": order.customer_name,
-        "table_number": order.table.table_number if order.table else None,
         "total": float(order.total),
         "created_at": order.created_at.isoformat() if order.created_at else None,
         "items": [{
@@ -361,6 +385,8 @@ def check_order_status(order_id):
 
 @public_bp.route("/orders/<order_id>/create-payment", methods=["POST"])
 @public_bp.route("/orders/<order_id>/pay", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_KASIR, ROLE_ADMIN, ROLE_SUPER_ADMIN)
 def generate_qris_payment(order_id):
     """
     Generate dynamic QRIS charge via payment gateway.
@@ -632,6 +658,8 @@ def payment_webhook():
 
 
 @public_bp.route("/orders/<order_id>/poll-payment", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_KASIR, ROLE_ADMIN, ROLE_SUPER_ADMIN)
 @limiter.limit("6 per minute")
 def poll_qris_payment(order_id):
     order = (

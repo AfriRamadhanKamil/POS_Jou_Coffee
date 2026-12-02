@@ -16,7 +16,7 @@ users_bp = Blueprint("users", __name__, url_prefix="/api/v1")
 @jwt_required()
 @role_required(ROLE_SUPER_ADMIN)
 def list_users():
-    query = User.query_active()
+    query = User.query_active().execution_options(include_all_outlets=True)
     users = query.all()
     result = [{
         "id": u.id,
@@ -24,6 +24,7 @@ def list_users():
         "name": u.name,
         "role": u.role,
         "is_active": u.is_active,
+        "outlet_id": u.outlet_id,
         "created_at": u.created_at.isoformat() if u.created_at else None
     } for u in users]
 
@@ -53,13 +54,25 @@ def create_user():
     if User.query.filter_by(username=username).first():
         return error_response("Username sudah terdaftar", 400)
 
+    from app.common.models import Outlet
+
+    outlet_id = data.get("outlet_id")
+    if outlet_id:
+        outlet = Outlet.query_active().filter_by(
+            id=outlet_id,
+            is_active=True,
+        ).first()
+        if not outlet:
+            return error_response("Outlet tidak ditemukan atau tidak aktif", 404)
+
     user = User(
         username=username,
         password_hash=hash_password(password),
         pin_hash=hash_password(str(pin)) if pin else None,
         name=name,
         role=role,
-        is_active=True
+        is_active=True,
+        outlet_id=outlet_id or None,
     )
     db.session.add(user)
     db.session.commit()
@@ -68,7 +81,8 @@ def create_user():
         "id": user.id,
         "username": user.username,
         "name": user.name,
-        "role": user.role
+        "role": user.role,
+        "outlet_id": user.outlet_id,
     }, "User berhasil dibuat", 201)
 
 
@@ -79,7 +93,9 @@ def update_user(user_id):
     claims = get_jwt()
     current_role = claims.get("role")
 
-    user = User.query.get(user_id)
+    user = User.query.execution_options(include_all_outlets=True).filter_by(
+        id=user_id
+    ).first()
     if not user or user.deleted_at is not None:
         return error_response("User tidak ditemukan", 404)
 
@@ -95,9 +111,24 @@ def update_user(user_id):
         user.pin_hash = hash_password(str(data["pin"]))
     if "is_active" in data:
         user.is_active = bool(data["is_active"])
+    if "outlet_id" in data:
+        from app.common.models import Outlet
+
+        outlet = Outlet.query_active().filter_by(
+            id=data["outlet_id"],
+            is_active=True,
+        ).first()
+        if not outlet:
+            return error_response("Outlet tidak ditemukan atau tidak aktif", 404)
+        user.outlet_id = outlet.id
 
     db.session.commit()
-    return api_response({"id": user.id, "username": user.username, "name": user.name}, "User berhasil diperbarui")
+    return api_response({
+        "id": user.id,
+        "username": user.username,
+        "name": user.name,
+        "outlet_id": user.outlet_id,
+    }, "User berhasil diperbarui")
 
 
 @users_bp.route("/users/<user_id>", methods=["DELETE"])
@@ -107,7 +138,9 @@ def delete_user(user_id):
     claims = get_jwt()
     current_role = claims.get("role")
 
-    user = User.query.get(user_id)
+    user = User.query.execution_options(include_all_outlets=True).filter_by(
+        id=user_id
+    ).first()
     if not user or user.deleted_at is not None:
         return error_response("User tidak ditemukan", 404)
 

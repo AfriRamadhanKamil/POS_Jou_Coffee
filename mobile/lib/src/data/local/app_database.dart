@@ -21,13 +21,29 @@ class PendingOrders extends Table {
   Set<Column<Object>> get primaryKey => {idempotencyKey};
 }
 
-@DriftDatabase(tables: [CachedCatalogs, PendingOrders])
+class CachedReceiptTemplates extends Table {
+  TextColumn get outletId => text()();
+  TextColumn get payload => text()();
+
+  @override
+  Set<Column<Object>> get primaryKey => {outletId};
+}
+
+@DriftDatabase(tables: [CachedCatalogs, PendingOrders, CachedReceiptTemplates])
 class AppDatabase extends _$AppDatabase {
   AppDatabase([QueryExecutor? executor])
     : super(executor ?? driftDatabase(name: 'jou_coffee'));
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
+
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+    onCreate: (m) => m.createAll(),
+    onUpgrade: (m, from, to) async {
+      if (from < 2) await m.createTable(cachedReceiptTemplates);
+    },
+  );
 
   Future<void> cacheCatalog(String payload) {
     return into(cachedCatalogs).insertOnConflictUpdate(
@@ -44,6 +60,22 @@ class AppDatabase extends _$AppDatabase {
 
   Future<void> clearCachedCatalog() {
     return delete(cachedCatalogs).go();
+  }
+
+  Future<void> cacheReceiptTemplate(String outletId, String payload) {
+    return into(cachedReceiptTemplates).insertOnConflictUpdate(
+      CachedReceiptTemplatesCompanion.insert(
+        outletId: outletId,
+        payload: payload,
+      ),
+    );
+  }
+
+  Future<String?> readCachedReceiptTemplate(String outletId) async {
+    final row = await (select(
+      cachedReceiptTemplates,
+    )..where((table) => table.outletId.equals(outletId))).getSingleOrNull();
+    return row?.payload;
   }
 
   Future<void> enqueueOrder(String key, String payload) {

@@ -1,6 +1,6 @@
-html { min-width: 320px; background: #f7f5f0; }
-body { margin: 0; min-width: 320px; min-height: 100vh; }
+html { min-width: 320px; background: #f2eeeb; }
+body { margin: 0; min-width: 320px; min-height: 100vh; font-family: "Poppins", system-ui, sans-serif; font-size: 18px; color: #8b4513; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
-  outline: 3px solid #ba8056;
+  outline: 3px solid #d2691e;
   outline-offset: 2px;
 }

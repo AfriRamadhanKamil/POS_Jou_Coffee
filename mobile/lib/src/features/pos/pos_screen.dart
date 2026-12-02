@@ -11,6 +11,8 @@ import '../../data/api/api_client.dart';
 import '../../data/local/app_database.dart';
 import '../../data/pos_repository.dart';
 import '../../data/receipt_printer.dart';
+import '../../data/receipt_template.dart';
+import '../reports/reports_screen.dart' show reportDataProvider;
 
 final posCatalogProvider = FutureProvider<PosCatalog>(
   (ref) => ref.watch(posRepositoryProvider).loadCatalog(),
@@ -27,6 +29,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
   final _searchController = TextEditingController();
   final _externalOrderController = TextEditingController();
   final _customerNameController = TextEditingController();
+  final _tableNumberController = TextEditingController();
   final List<CartLine> _cart = [];
   String _search = '';
   String _orderType = 'DINE_IN';
@@ -34,7 +37,6 @@ class _PosScreenState extends ConsumerState<PosScreen> {
   String _discountMode = 'AMOUNT';
   double _discountValue = 0;
   String? _selectedCategory;
-  String? _selectedTableId;
   String? _selectedChannelId;
 
   @override
@@ -42,6 +44,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     _searchController.dispose();
     _externalOrderController.dispose();
     _customerNameController.dispose();
+    _tableNumberController.dispose();
     super.dispose();
   }
 
@@ -233,8 +236,8 @@ class _PosScreenState extends ConsumerState<PosScreen> {
       _showMessage('Nama Pelanggan wajib diisi.');
       return;
     }
-    if (_orderType == 'DINE_IN' && _selectedTableId == null) {
-      _showMessage('Pilih meja sebelum menyimpan pesanan Dine In.');
+    if (_orderType == 'DINE_IN' && _tableNumberController.text.trim().isEmpty) {
+      _showMessage('Nomor meja wajib diisi untuk pesanan Dine In.');
       return;
     }
     if (_orderType == 'DELIVERY' && _selectedChannelId == null) {
@@ -290,7 +293,8 @@ class _PosScreenState extends ConsumerState<PosScreen> {
       'source': _orderType == 'DELIVERY' ? 'ONLINE_PLATFORM' : 'POS',
       'order_type': _orderType,
       'customer_name': _customerNameController.text.trim(),
-      if (_orderType == 'DINE_IN') 'table_id': _selectedTableId,
+      if (_orderType == 'DINE_IN')
+        'table_number': _tableNumberController.text.trim(),
       if (_orderType == 'DELIVERY') ...{
         'channel_id': _selectedChannelId,
         'external_order_id': _externalOrderController.text.trim(),
@@ -334,14 +338,19 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     try {
       final order = await ref.read(posRepositoryProvider).createOrder(payload);
       ref.invalidate(pendingOrdersProvider);
+      if (!order.queued) ref.invalidate(reportDataProvider);
       if (!mounted) return;
       final purchasedItems = List<CartLine>.of(_cart);
+      final tableNumber = _orderType == 'DINE_IN'
+          ? _tableNumberController.text.trim()
+          : null;
       setState(() {
         _cart.clear();
         _externalOrderController.clear();
+        _tableNumberController.clear();
         _discountValue = 0;
       });
-      await _showOrderComplete(order, purchasedItems);
+      await _showOrderComplete(order, purchasedItems, tableNumber: tableNumber);
     } on Exception catch (error) {
       if (mounted) {
         _showMessage('Pesanan belum tersimpan: ${apiErrorMessage(error)}');
@@ -351,8 +360,9 @@ class _PosScreenState extends ConsumerState<PosScreen> {
 
   Future<void> _showOrderComplete(
     CreatedOrder order,
-    List<CartLine> purchasedItems,
-  ) async {
+    List<CartLine> purchasedItems, {
+    String? tableNumber,
+  }) async {
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -373,12 +383,28 @@ class _PosScreenState extends ConsumerState<PosScreen> {
             onPressed: () async {
               Navigator.pop(dialogContext);
               try {
+                final templateLoad =
+                    await ReceiptTemplateRepository(
+                      api: ref.read(apiClientProvider),
+                      database: ref.read(appDatabaseProvider),
+                    ).load(
+                      ref.read(authControllerProvider).session?.outletId ??
+                          defaultReceiptOutletId,
+                    );
+                if (!mounted) return;
+                if (templateLoad.warning != null && mounted) {
+                  _showMessage(
+                    'Peringatan template struk: ${templateLoad.warning}',
+                  );
+                }
                 await ReceiptPrinter().printOrder(
                   context,
                   orderNumber: order.orderNumber,
                   items: purchasedItems,
                   total: order.total,
+                  template: templateLoad.template,
                   customerName: _customerNameController.text.trim(),
+                  tableNumber: tableNumber,
                   orderType: _orderType,
                   paymentMethod: _paymentMethod,
                   discount: _discountAmount,
@@ -411,17 +437,22 @@ class _PosScreenState extends ConsumerState<PosScreen> {
       useSafeArea: true,
       backgroundColor: Colors.transparent,
       builder: (sheetContext) => StatefulBuilder(
-        builder: (sheetContext, setSheetState) => FractionallySizedBox(
-          heightFactor: 0.96,
-          child: ClipRRect(
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-            child: _cartPanel(
-              catalog,
-              onChanged: () => setSheetState(() {}),
-              showBackButton: true,
+        builder: (sheetContext, setSheetState) {
+          final keyboardOpen = MediaQuery.viewInsetsOf(sheetContext).bottom > 0;
+          return FractionallySizedBox(
+            heightFactor: keyboardOpen ? 1 : 0.96,
+            child: ClipRRect(
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(20),
+              ),
+              child: _cartPanel(
+                catalog,
+                onChanged: () => setSheetState(() {}),
+                showBackButton: true,
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -609,43 +640,43 @@ class _PosScreenState extends ConsumerState<PosScreen> {
         Expanded(
           child: products.isEmpty
               ? Center(
-              child: Text(
-                _search.isEmpty ? 'Belum ada menu.' : 'Menu tidak ditemukan.',
-              ),
+                  child: Text(
+                    _search.isEmpty
+                        ? 'Belum ada menu.'
+                        : 'Menu tidak ditemukan.',
+                  ),
                 )
               : LayoutBuilder(
-              builder: (context, constraints) {
-                final columns = constraints.maxWidth >= 900
-                    ? 4
-                    : constraints.maxWidth >= 500
-                    ? 3
-                    : 2;
-                return GridView.builder(
-                  itemCount: products.length,
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: columns,
-                    mainAxisSpacing: 10,
-                    crossAxisSpacing: 10,
-                    childAspectRatio: constraints.maxWidth < 300
-                        ? 0.68
-                        : columns == 4
-                        ? 0.88
-                        : 0.82,
-                  ),
-                  itemBuilder: (context, index) {
-                    final product = products[index];
-                    return _ProductCard(
-                      product: product,
-                      onTap: product.available
-                          ? () => _addProduct(
-                              product,
-                              catalog.modifierGroups,
-                            )
-                          : null,
+                  builder: (context, constraints) {
+                    final columns = constraints.maxWidth >= 900
+                        ? 4
+                        : constraints.maxWidth >= 500
+                        ? 3
+                        : 2;
+                    return GridView.builder(
+                      itemCount: products.length,
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: columns,
+                        mainAxisSpacing: 10,
+                        crossAxisSpacing: 10,
+                        childAspectRatio: constraints.maxWidth < 300
+                            ? 0.68
+                            : columns == 4
+                            ? 0.88
+                            : 0.82,
+                      ),
+                      itemBuilder: (context, index) {
+                        final product = products[index];
+                        return _ProductCard(
+                          product: product,
+                          onTap: product.available
+                              ? () =>
+                                    _addProduct(product, catalog.modifierGroups)
+                              : null,
+                        );
+                      },
                     );
                   },
-                );
-              },
                 ),
         ),
       ],
@@ -657,7 +688,6 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     VoidCallback? onChanged,
     bool showBackButton = false,
   }) {
-    final tables = catalog.tables;
     return Card(
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
@@ -717,242 +747,253 @@ class _PosScreenState extends ConsumerState<PosScreen> {
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            child: SegmentedButton<String>(
-              showSelectedIcon: true,
-              segments: const [
-                ButtonSegment(value: 'DINE_IN', label: Text('Dine In')),
-                ButtonSegment(value: 'TAKE_AWAY', label: Text('Take Away')),
-                ButtonSegment(value: 'DELIVERY', label: Text('Online')),
-              ],
-              selected: {_orderType},
-              onSelectionChanged: (selection) {
-                final nextType = selection.first;
-                setState(() {
-                  _orderType = nextType;
-                  _selectedTableId = null;
-                  _selectedChannelId = null;
-                  if (nextType != 'DELIVERY') {
-                    _externalOrderController.clear();
-                  }
-                });
-                onChanged?.call();
-              },
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-            child: TextField(
-              controller: _customerNameController,
-              textInputAction: TextInputAction.next,
-              decoration: const InputDecoration(
-                labelText: 'Nama Pelanggan',
-                hintText: 'Wajib diisi',
-                isDense: true,
-              ),
-              onChanged: (_) => onChanged?.call(),
-            ),
-          ),
-          if (_orderType == 'DINE_IN')
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-              child: DropdownButtonFormField<String>(
-                initialValue: _selectedTableId,
-                decoration: const InputDecoration(
-                  labelText: 'Meja',
-                  isDense: true,
-                ),
-                hint: const Text('Pilih meja'),
-                items: [
-                  for (final table in tables)
-                    DropdownMenuItem(
-                      value: table.id,
-                      child: Text('Meja ${table.number}'),
-                    ),
-                ],
-                onChanged: (value) {
-                  setState(() => _selectedTableId = value);
-                  onChanged?.call();
-                },
-              ),
-            ),
-          if (_orderType == 'DELIVERY') ...[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-              child: DropdownButtonFormField<String>(
-                initialValue: _selectedChannelId,
-                decoration: const InputDecoration(
-                  labelText: 'Channel',
-                  isDense: true,
-                ),
-                hint: const Text('Pilih channel'),
-                items: [
-                  for (final channel in catalog.channels)
-                    DropdownMenuItem(
-                      value: channel.id,
-                      child: Text(channel.name),
-                    ),
-                ],
-                onChanged: (value) {
-                  setState(() => _selectedChannelId = value);
-                  onChanged?.call();
-                },
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-              child: TextField(
-                controller: _externalOrderController,
-                decoration: const InputDecoration(
-                  labelText: 'ID pesanan platform',
-                  isDense: true,
-                ),
-              ),
-            ),
-          ],
-          const Divider(height: 18),
           Expanded(
-            child: _cart.isEmpty
-                ? const Center(
-                    child: Text(
-                      'Keranjang masih kosong. Pilih menu untuk mulai.',
-                      textAlign: TextAlign.center,
-                    ),
-                  )
-                : ListView.separated(
+            child: SingleChildScrollView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 14),
-                    itemCount: _cart.length,
-                    separatorBuilder: (context, index) =>
-                        const Divider(height: 1),
-                    itemBuilder: (context, index) {
-                      final line = _cart[index];
-                      return ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(
-                          line.menu.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 13),
+                    child: SegmentedButton<String>(
+                      showSelectedIcon: true,
+                      segments: const [
+                        ButtonSegment(value: 'DINE_IN', label: Text('Dine In')),
+                        ButtonSegment(
+                          value: 'TAKE_AWAY',
+                          label: Text('Take Away'),
                         ),
-                        subtitle: Text(
-                          [
-                            if (line.variant != null) line.variant!.name,
-                            ...line.modifiers.map((item) => item.name),
-                            if (line.notes != null) 'Catatan: ${line.notes}',
-                          ].join(' · '),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                        ButtonSegment(
+                          value: 'DELIVERY',
+                          label: Text('Delivery'),
                         ),
-                        onTap: () => _editNote(index),
-                        trailing: SizedBox(
-                          width: 120,
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              IconButton(
-                                tooltip: 'Kurangi jumlah',
-                                constraints: const BoxConstraints(
-                                  minWidth: 44,
-                                  minHeight: 44,
+                      ],
+                      selected: {_orderType},
+                      onSelectionChanged: (selection) {
+                        final nextType = selection.first;
+                        setState(() {
+                          _orderType = nextType;
+                          _selectedChannelId = null;
+                          if (nextType != 'DELIVERY') {
+                            _externalOrderController.clear();
+                          }
+                        });
+                        onChanged?.call();
+                      },
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                    child: TextField(
+                      controller: _customerNameController,
+                      textInputAction: TextInputAction.next,
+                      decoration: const InputDecoration(
+                        labelText: 'Nama Pelanggan',
+                        hintText: 'Wajib diisi',
+                        isDense: true,
+                      ),
+                      onChanged: (_) => onChanged?.call(),
+                    ),
+                  ),
+                  if (_orderType == 'DINE_IN')
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                      child: TextField(
+                        controller: _tableNumberController,
+                        textInputAction: TextInputAction.next,
+                        decoration: const InputDecoration(
+                          labelText: 'Nomor Meja',
+                          hintText: 'Contoh: 1 atau A-01',
+                          isDense: true,
+                        ),
+                        onChanged: (_) => onChanged?.call(),
+                      ),
+                    ),
+                  if (_orderType == 'DELIVERY') ...[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                      child: DropdownButtonFormField<String>(
+                        initialValue: _selectedChannelId,
+                        decoration: const InputDecoration(
+                          labelText: 'Channel',
+                          isDense: true,
+                        ),
+                        hint: const Text('Pilih channel'),
+                        items: [
+                          for (final channel in catalog.channels)
+                            DropdownMenuItem(
+                              value: channel.id,
+                              child: Text(channel.name),
+                            ),
+                        ],
+                        onChanged: (value) {
+                          setState(() => _selectedChannelId = value);
+                          onChanged?.call();
+                        },
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                      child: TextField(
+                        controller: _externalOrderController,
+                        decoration: const InputDecoration(
+                          labelText: 'ID pesanan platform',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const Divider(height: 18),
+                  if (_cart.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text(
+                        'Keranjang masih kosong. Pilih menu untuk mulai.',
+                        textAlign: TextAlign.center,
+                      ),
+                    )
+                  else
+                    ListView.separated(
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      itemCount: _cart.length,
+                      separatorBuilder: (context, index) =>
+                          const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final line = _cart[index];
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            line.menu.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 15),
+                          ),
+                          subtitle: Text(
+                            [
+                              if (line.variant != null) line.variant!.name,
+                              ...line.modifiers.map((item) => item.name),
+                              if (line.notes != null) 'Catatan: ${line.notes}',
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          onTap: () => _editNote(index),
+                          trailing: SizedBox(
+                            width: 120,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                IconButton(
+                                  tooltip: 'Kurangi jumlah',
+                                  constraints: const BoxConstraints(
+                                    minWidth: 44,
+                                    minHeight: 44,
+                                  ),
+                                  onPressed: () => _changeQuantity(
+                                    index,
+                                    -1,
+                                    onChanged: onChanged,
+                                  ),
+                                  icon: const Icon(Icons.remove_circle_outline),
                                 ),
-                                onPressed: () => _changeQuantity(
-                                  index,
-                                  -1,
-                                  onChanged: onChanged,
+                                Text('${line.quantity}'),
+                                IconButton(
+                                  tooltip: 'Tambah jumlah',
+                                  constraints: const BoxConstraints(
+                                    minWidth: 44,
+                                    minHeight: 44,
+                                  ),
+                                  onPressed: () => _changeQuantity(
+                                    index,
+                                    1,
+                                    onChanged: onChanged,
+                                  ),
+                                  icon: const Icon(Icons.add_circle_outline),
                                 ),
-                                icon: const Icon(Icons.remove_circle_outline),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  const Divider(height: 1),
+                  Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            const Expanded(child: Text('Subtotal')),
+                            Text(_rupiah(_subtotal)),
+                          ],
+                        ),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextButton.icon(
+                                onPressed: _cart.isEmpty
+                                    ? null
+                                    : () => _editDiscount(onChanged: onChanged),
+                                icon: const Icon(Icons.discount_outlined),
+                                label: Text(
+                                  _discountAmount > 0
+                                      ? 'Diskon ${_discountMode == 'PERCENT' ? '${_discountValue.toStringAsFixed(1)}%' : ''}'
+                                      : 'Tambah diskon',
+                                ),
                               ),
-                              Text('${line.quantity}'),
-                              IconButton(
-                                tooltip: 'Tambah jumlah',
-                                constraints: const BoxConstraints(
-                                  minWidth: 44,
-                                  minHeight: 44,
-                                ),
-                                onPressed: () => _changeQuantity(
-                                  index,
-                                  1,
-                                  onChanged: onChanged,
-                                ),
-                                icon: const Icon(Icons.add_circle_outline),
+                            ),
+                            Text('-${_rupiah(_discountAmount)}'),
+                          ],
+                        ),
+                        Row(
+                          children: [
+                            const Expanded(child: Text('Total')),
+                            Text(
+                              _rupiah(_total),
+                              style: Theme.of(context).textTheme.titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        if (_orderType != 'DELIVERY') ...[
+                          SegmentedButton<String>(
+                            segments: const [
+                              ButtonSegment(
+                                value: 'TUNAI',
+                                label: Text('Tunai'),
+                              ),
+                              ButtonSegment(
+                                value: 'QRIS_STATIS',
+                                label: Text('QRIS statis'),
                               ),
                             ],
+                            selected: {_paymentMethod},
+                            onSelectionChanged: (selection) {
+                              setState(() => _paymentMethod = selection.first);
+                              onChanged?.call();
+                            },
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: _cart.isEmpty
+                                ? null
+                                : () => _checkout(onChanged: onChanged),
+                            icon: const Icon(Icons.payments_outlined),
+                            label: Text('Bayar ${_rupiah(_total)}'),
                           ),
                         ),
-                      );
-                    },
-                  ),
-          ),
-          const Divider(height: 1),
-          Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    const Expanded(child: Text('Subtotal')),
-                    Text(_rupiah(_subtotal)),
-                  ],
-                ),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextButton.icon(
-                        onPressed: _cart.isEmpty
-                            ? null
-                            : () => _editDiscount(onChanged: onChanged),
-                        icon: const Icon(Icons.discount_outlined),
-                        label: Text(
-                          _discountAmount > 0
-                              ? 'Diskon ${_discountMode == 'PERCENT' ? '${_discountValue.toStringAsFixed(1)}%' : ''}'
-                              : 'Tambah diskon',
-                        ),
-                      ),
+                      ],
                     ),
-                    Text('-${_rupiah(_discountAmount)}'),
-                  ],
-                ),
-                Row(
-                  children: [
-                    const Expanded(child: Text('Total')),
-                    Text(
-                      _rupiah(_total),
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                if (_orderType != 'DELIVERY') ...[
-                  SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(value: 'TUNAI', label: Text('Tunai')),
-                      ButtonSegment(
-                        value: 'QRIS_STATIS',
-                        label: Text('QRIS statis'),
-                      ),
-                    ],
-                    selected: {_paymentMethod},
-                    onSelectionChanged: (selection) {
-                      setState(() => _paymentMethod = selection.first);
-                      onChanged?.call();
-                    },
                   ),
-                  const SizedBox(height: 12),
                 ],
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: _cart.isEmpty
-                        ? null
-                        : () => _checkout(onChanged: onChanged),
-                    icon: const Icon(Icons.payments_outlined),
-                    label: Text('Bayar ${_rupiah(_total)}'),
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
         ],
@@ -975,13 +1016,23 @@ class _ProductCard extends StatelessWidget {
         .where((name) => name.isNotEmpty)
         .take(2)
         .join(' / ');
-    final minimumPrice = product.variants.fold<double>(
-      product.price,
-      (lowestPrice, variant) {
-        final variantPrice = product.price + variant.priceAdjustment;
-        return variantPrice < lowestPrice ? variantPrice : lowestPrice;
-      },
-    );
+    final minimumPrice = product.variants.fold<double>(product.price, (
+      lowestPrice,
+      variant,
+    ) {
+      final variantPrice = product.price + variant.priceAdjustment;
+      return variantPrice < lowestPrice ? variantPrice : lowestPrice;
+    });
+    final temperatureLabel = switch (product.temperatureType) {
+      'HOT_ONLY' => 'Hot Only',
+      'ICED_ONLY' => 'Iced Only',
+      _ => 'Hot / Iced',
+    };
+    final temperatureColor = switch (product.temperatureType) {
+      'HOT_ONLY' => Colors.red.shade700,
+      'ICED_ONLY' => Colors.blue.shade700,
+      _ => colors.primary,
+    };
     return Card(
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
@@ -992,17 +1043,31 @@ class _ProductCard extends StatelessWidget {
           children: [
             SizedBox(
               height: 36,
-              child: Center(
-                child: Icon(
-                  Icons.coffee,
-                  size: 30,
-                  color: product.available ? colors.primary : colors.outline,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: temperatureColor.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    temperatureLabel,
+                    style: TextStyle(
+                      color: temperatureColor,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
                 ),
               ),
             ),
             const SizedBox(height: 2),
             SizedBox(
-              height: 36,
+              height: 42,
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
@@ -1011,7 +1076,7 @@ class _ProductCard extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     color: const Color(0xff7c4a22),
-                    fontSize: 14,
+                    fontSize: 17,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -1039,7 +1104,7 @@ class _ProductCard extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: const Color(0xff7c4a22),
-                            fontSize: 12,
+                            fontSize: 14,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
@@ -1048,13 +1113,13 @@ class _ProductCard extends StatelessWidget {
             ),
             const SizedBox(height: 2),
             SizedBox(
-              height: 20,
+              height: 22,
               child: Text(
                 product.available ? _rupiah(minimumPrice) : 'Stok habis',
                 textAlign: TextAlign.right,
                 style: TextStyle(
                   color: product.available ? colors.tertiary : colors.error,
-                  fontSize: 13,
+                  fontSize: 16,
                   fontWeight: FontWeight.w700,
                 ),
               ),
@@ -1115,7 +1180,7 @@ class _StatusBanner extends StatelessWidget {
       children: [
         Icon(icon, size: 18),
         const SizedBox(width: 8),
-        Expanded(child: Text(message, style: const TextStyle(fontSize: 12))),
+        Expanded(child: Text(message, style: const TextStyle(fontSize: 14))),
       ],
     ),
   );
@@ -1145,7 +1210,7 @@ class _PendingSyncBanner extends StatelessWidget {
             Expanded(
               child: Text(
                 '${orders.length} pesanan menunggu sinkronisasi.',
-                style: const TextStyle(fontSize: 12),
+                style: const TextStyle(fontSize: 14),
               ),
             ),
             TextButton(onPressed: onSync, child: const Text('Coba lagi')),
@@ -1506,17 +1571,23 @@ class _PaymentDialogState extends State<_PaymentDialog> {
   bool _qrisReceived = false;
   String? _error;
 
+  double get _cashReceived =>
+      double.tryParse(_amountController.text.replaceAll('.', '')) ?? 0;
+
   @override
   void initState() {
     super.initState();
     _method = widget.initialMethod;
     _amountController = TextEditingController(
       text: widget.total.toStringAsFixed(0),
-    );
+    )..addListener(_onAmountChanged);
   }
+
+  void _onAmountChanged() => setState(() {});
 
   @override
   void dispose() {
+    _amountController.removeListener(_onAmountChanged);
     _amountController.dispose();
     super.dispose();
   }
@@ -1571,6 +1642,13 @@ class _PaymentDialogState extends State<_PaymentDialog> {
                 labelText: 'Uang diterima',
                 prefixText: 'Rp ',
               ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Kembalian ${_rupiah((_cashReceived - widget.total).clamp(0, double.infinity))}',
+              style: Theme.of(
+                context,
+              ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
             ),
           ] else
             CheckboxListTile(

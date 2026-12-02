@@ -24,7 +24,7 @@ export type MenuItem = {
   id: string
   name: string
   description?: string | null
-  image_url?: string | null
+  temperature_type: 'PILIHAN' | 'HOT_ONLY' | 'ICED_ONLY'
   base_price: number
   is_available: boolean
   variants: { id: string; name: string; price_adjustment: number }[]
@@ -37,9 +37,9 @@ export type MenuCategory = {
 }
 
 export type PublicMenu = {
-  table: { id: string; number: string; name?: string | null }
   categories: MenuCategory[]
   modifier_groups: ModifierGroup[]
+  delivery_channels: { id: string; name: string; url: string }[]
 }
 
 export type OrderStatus = {
@@ -48,6 +48,8 @@ export type OrderStatus = {
   status: string
   payment_status: string
   customer_name: string
+  customer_phone?: string | null
+  order_type?: string
   total: number
 }
 
@@ -60,12 +62,13 @@ export async function createQrOrder(
   token: string,
   order: {
     customer_name: string
+    customer_phone?: string
     order_type: 'DINE_IN' | 'TAKE_AWAY'
-    payment_method: 'TUNAI' | 'QRIS'
     items: {
       menu_id: string
       item_name: string
       quantity: number
+      temperature_type: 'HOT' | 'ICED'
       variant_id?: string
       modifier_ids: string[]
     }[]
@@ -75,15 +78,6 @@ export async function createQrOrder(
     `/public/qr/${encodeURIComponent(token)}/orders`,
     order,
   )
-  return data.data
-}
-
-export async function createQrisPayment(orderId: string): Promise<{
-  qris_content: string | null
-  qris_image_data: string | null
-  expires_in_minutes: number
-}> {
-  const { data } = await api.post(`/public/orders/${orderId}/pay`)
   return data.data
 }
 

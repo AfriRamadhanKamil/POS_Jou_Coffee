@@ -1,10 +1,10 @@
 from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, Text
 from sqlalchemy.orm import relationship
 from app.extensions import db
-from app.common.models import SyncBaseModel, get_utc_now
+from app.common.models import OutletScopedModel, SyncBaseModel, get_utc_now
 
 
-class User(SyncBaseModel):
+class User(OutletScopedModel, SyncBaseModel):
     __tablename__ = "users"
 
     username = Column(String(50), unique=True, nullable=False, index=True)
@@ -52,7 +52,7 @@ class Device(SyncBaseModel):
     user = relationship("User", back_populates="devices")
 
 
-class AuditLog(SyncBaseModel):
+class AuditLog(OutletScopedModel, SyncBaseModel):
     __tablename__ = "audit_logs"
 
     user_id = Column(String(36), nullable=True, index=True)

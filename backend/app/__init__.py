@@ -8,6 +8,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from app.config import config_by_name
 from app.extensions import db, migrate, jwt, ma, cors, limiter, socketio
 from app.common.response import error_response
+from app.common.outlet_scope import register_outlet_scope_events
 
 
 def create_app(config_name=None):
@@ -67,6 +68,7 @@ def create_app(config_name=None):
 
     # Initialize extensions
     db.init_app(flask_app)
+    register_outlet_scope_events()
     migrate.init_app(flask_app, db)
     jwt.init_app(flask_app)
     ma.init_app(flask_app)
@@ -206,7 +208,9 @@ def create_app(config_name=None):
     from app.reports.routes import reports_bp
     from app.tables.routes import tables_bp
     from app.sync.routes import sync_bp
+    from app.outlets.routes import outlets_bp
 
+    flask_app.register_blueprint(outlets_bp)
     flask_app.register_blueprint(auth_bp)
     flask_app.register_blueprint(users_bp)
     flask_app.register_blueprint(catalog_bp)

@@ -1,9 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../app/providers.dart';
 import '../../data/api/api_client.dart';
+import '../../data/pos_repository.dart';
+import '../../data/receipt_printer.dart';
+import '../../data/receipt_template.dart';
+import '../reports/reports_screen.dart' show reportDataProvider;
 
 final pendingQrOrdersProvider = FutureProvider<List<Map<String, dynamic>>>((
   ref,
@@ -173,14 +178,124 @@ class _PendingOrderCard extends ConsumerStatefulWidget {
 
 class _PendingOrderCardState extends ConsumerState<_PendingOrderCard> {
   bool _busy = false;
+  bool _paid = false;
+  String? _paidMethod;
+  String? _paymentIdempotencyKey;
+  _PaymentDetails? _paymentAttempt;
 
-  Future<void> _approve() async {
-    await _runAction(
-      () => ref
-          .read(apiClientProvider)
-          .postData('/orders/${widget.order['id']}/approve'),
-      success: 'Pesanan disetujui.',
-    );
+  Future<void> _payAndPrint() async {
+    if (_busy) return;
+    final alreadyPaid = _paid || widget.order['payment_status'] == 'PAID';
+    final total = (widget.order['total'] as num?)?.toDouble() ?? 0;
+    final payment = alreadyPaid
+        ? null
+        : await showDialog<_PaymentDetails>(
+            context: context,
+            builder: (context) => _QrPaymentDialog(total: total),
+          );
+    if (!alreadyPaid && payment == null) return;
+
+    setState(() => _busy = true);
+    try {
+      final api = ref.read(apiClientProvider);
+      if (payment != null) {
+        final sameAttempt =
+            _paymentAttempt?.method == payment.method &&
+            _paymentAttempt?.amount == payment.amount;
+        if (!sameAttempt) {
+          _paymentAttempt = payment;
+          _paymentIdempotencyKey = const Uuid().v4();
+        }
+        await api.postData(
+          '/orders/${widget.order['id']}/payments',
+          body: {
+            'payment_method': payment.method,
+            'amount': payment.amount,
+            'idempotency_key': _paymentIdempotencyKey,
+          },
+        );
+        _paid = true;
+        _paidMethod = payment.method;
+        _paymentAttempt = null;
+        _paymentIdempotencyKey = null;
+        widget.onChanged();
+      }
+
+      final orderItems = (widget.order['items'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(_receiptLine)
+          .toList();
+      final paymentMethod =
+          payment?.method ??
+          _paidMethod ??
+          widget.order['payment_method'] as String? ??
+          'TUNAI';
+      final orderType = switch (widget.order['order_type']) {
+        'DINE_IN' => 'Dine In',
+        'TAKE_AWAY' => 'Take Away',
+        'DELIVERY' => 'Delivery',
+        _ => 'Pesanan QR',
+      };
+      final templateLoad =
+          await ReceiptTemplateRepository(
+            api: api,
+            database: ref.read(appDatabaseProvider),
+          ).load(
+            ref.read(authControllerProvider).session?.outletId ??
+                defaultReceiptOutletId,
+          );
+      if (!mounted) return;
+      if (templateLoad.warning != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Peringatan template struk: ${templateLoad.warning}'),
+          ),
+        );
+      }
+      final printed = await ReceiptPrinter().printOrder(
+        context,
+        orderNumber: widget.order['order_no'] as String? ?? 'QR',
+        items: orderItems,
+        total: total,
+        template: templateLoad.template,
+        customerName: widget.order['customer_name'] as String?,
+        customerPhone: widget.order['customer_phone'] as String?,
+        orderType: orderType,
+        paymentMethod: paymentMethod == 'QRIS_STATIS' ? 'QRIS Kasir' : 'Tunai',
+      );
+      if (!printed) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Pembayaran tercatat. Cetak struk untuk menyelesaikan pesanan.',
+              ),
+            ),
+          );
+        }
+        widget.onChanged();
+        return;
+      }
+
+      await api.postData('/orders/${widget.order['id']}/approve');
+      ref.invalidate(reportDataProvider);
+      widget.onChanged();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Pembayaran dicatat dan struk dicetak.'),
+          ),
+        );
+      }
+    } on Exception catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Aksi gagal: ${apiErrorMessage(error)}')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _reject() async {
@@ -253,9 +368,17 @@ class _PendingOrderCardState extends ConsumerState<_PendingOrderCard> {
   @override
   Widget build(BuildContext context) {
     final order = widget.order;
+    final isPaid = _paid || order['payment_status'] == 'PAID';
     final items = order['items'] as List<dynamic>? ?? const [];
     final total = (order['total'] as num?)?.toDouble() ?? 0;
     final createdAt = DateTime.tryParse(order['created_at'] as String? ?? '');
+    final orderType = switch (order['order_type']) {
+      'DINE_IN' => 'Dine In',
+      'TAKE_AWAY' => 'Take Away',
+      'DELIVERY' => 'Delivery',
+      _ => 'Pesanan QR',
+    };
+    final customerPhone = order['customer_phone'] as String?;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -266,9 +389,7 @@ class _PendingOrderCardState extends ConsumerState<_PendingOrderCard> {
               children: [
                 Expanded(
                   child: Text(
-                    order['table_number'] == null
-                        ? 'Take Away · ${order['customer_name'] ?? 'Pelanggan'}'
-                        : 'Meja ${order['table_number']} · Dine In',
+                    'Pelanggan · ${order['customer_name'] ?? 'Pelanggan'}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleMedium?.copyWith(
@@ -276,17 +397,25 @@ class _PendingOrderCardState extends ConsumerState<_PendingOrderCard> {
                     ),
                   ),
                 ),
-                const Chip(
-                  label: Text('Menunggu'),
+                Chip(
+                  label: Text(isPaid ? 'Sudah dibayar' : 'Belum dibayar'),
                   visualDensity: VisualDensity.compact,
                 ),
               ],
             ),
             Text(
-              '${order['order_no'] ?? 'Pesanan QR'} · QR · Tunai'
-              '${createdAt == null ? '' : ' · ${DateFormat('HH:mm').format(createdAt.toUtc().add(const Duration(hours: 7)))}'}',
+              '${order['order_no'] ?? 'Pesanan QR'} · $orderType'
+              '${createdAt == null ? '' : ' · ${DateFormat('HH:mm').format(createdAt.toLocal())}'}',
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            if (customerPhone != null && customerPhone.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  'Nomor HP · $customerPhone',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
             const Divider(height: 24),
             for (final item in items.whereType<Map<String, dynamic>>())
               Padding(
@@ -325,25 +454,32 @@ class _PendingOrderCardState extends ConsumerState<_PendingOrderCard> {
               children: [
                 Expanded(
                   child: FilledButton.icon(
-                    onPressed: _busy ? null : _approve,
+                    onPressed: _busy ? null : _payAndPrint,
                     icon: _busy
                         ? const SizedBox(
-                            width: 16,
-                            height: 16,
+                            width: 18,
+                            height: 18,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Icon(Icons.check),
-                    label: const Text('Terima'),
+                        : Icon(
+                            isPaid
+                                ? Icons.print_outlined
+                                : Icons.point_of_sale_outlined,
+                          ),
+                    label: Text(isPaid ? 'Cetak & terima' : 'Bayar & cetak'),
                   ),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _busy ? null : _reject,
-                    icon: const Icon(Icons.close),
-                    label: const Text('Tolak'),
+                if (!isPaid) ...[
+                  const SizedBox(width: 8),
+                  PopupMenuButton<String>(
+                    tooltip: 'Aksi Pesanan',
+                    enabled: !_busy,
+                    onSelected: (_) => _reject(),
+                    itemBuilder: (context) => const [
+                      PopupMenuItem(value: 'reject', child: Text('Tolak')),
+                    ],
                   ),
-                ),
+                ],
               ],
             ),
           ],
@@ -351,6 +487,130 @@ class _PendingOrderCardState extends ConsumerState<_PendingOrderCard> {
       ),
     );
   }
+}
+
+class _PaymentDetails {
+  const _PaymentDetails({required this.method, required this.amount});
+
+  final String method;
+  final double amount;
+}
+
+class _QrPaymentDialog extends StatefulWidget {
+  const _QrPaymentDialog({required this.total});
+
+  final double total;
+
+  @override
+  State<_QrPaymentDialog> createState() => _QrPaymentDialogState();
+}
+
+class _QrPaymentDialogState extends State<_QrPaymentDialog> {
+  late final TextEditingController _amountController;
+  String _method = 'TUNAI';
+
+  @override
+  void initState() {
+    super.initState();
+    _amountController = TextEditingController(
+      text: widget.total.toStringAsFixed(0),
+    );
+  }
+
+  @override
+  void dispose() {
+    _amountController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Pembayaran pesanan QR'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text('Total ${_rupiah(widget.total)}'),
+        const SizedBox(height: 12),
+        DropdownButtonFormField<String>(
+          initialValue: _method,
+          decoration: const InputDecoration(labelText: 'Metode pembayaran'),
+          items: const [
+            DropdownMenuItem(value: 'TUNAI', child: Text('Tunai')),
+            DropdownMenuItem(
+              value: 'QRIS_STATIS',
+              child: Text('QRIS di kasir'),
+            ),
+          ],
+          onChanged: (value) {
+            setState(() {
+              _method = value ?? 'TUNAI';
+              if (_method == 'QRIS_STATIS') {
+                _amountController.text = widget.total.toStringAsFixed(0);
+              }
+            });
+          },
+        ),
+        if (_method == 'TUNAI') ...[
+          const SizedBox(height: 12),
+          TextField(
+            controller: _amountController,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'Uang diterima',
+              prefixText: 'Rp ',
+            ),
+          ),
+        ],
+      ],
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Batal'),
+      ),
+      FilledButton(
+        onPressed: () {
+          final amount = _method == 'QRIS_STATIS'
+              ? widget.total
+              : double.tryParse(
+                  _amountController.text
+                      .replaceAll('.', '')
+                      .replaceAll(',', '.'),
+                );
+          if (amount == null || amount < widget.total) return;
+          Navigator.pop(
+            context,
+            _PaymentDetails(method: _method, amount: amount),
+          );
+        },
+        child: const Text('Bayar'),
+      ),
+    ],
+  );
+}
+
+CartLine _receiptLine(Map<String, dynamic> item) {
+  final quantity = ((item['quantity'] as num?)?.round() ?? 1)
+      .clamp(1, 999)
+      .toInt();
+  final subtotal = (item['subtotal'] as num?)?.toDouble() ?? 0;
+  final temperatureType = item['temperature_type'] as String? ?? 'HOT';
+  return CartLine(
+    menu: MenuProduct(
+      id: item['menu_id'] as String? ?? '',
+      name: item['item_name'] as String? ?? 'Menu',
+      price: subtotal / quantity,
+      available: true,
+      variants: const [],
+      temperatureType: temperatureType,
+    ),
+    variant: null,
+    modifiers: const [],
+    quantity: quantity,
+    temperatureType: temperatureType,
+    notes: item['notes'] as String?,
+  );
 }
 
 String _rupiah(num amount) => NumberFormat.currency(

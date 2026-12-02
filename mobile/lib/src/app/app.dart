@@ -10,12 +10,14 @@ import '../features/home/account_screen.dart';
 import '../features/management/management_screen.dart';
 import '../features/orders/orders_screen.dart';
 import '../features/pos/pos_screen.dart';
+import '../features/recipes/recipe_screen.dart';
 import '../features/reports/reports_screen.dart';
 import '../data/api/api_client.dart';
 import '../data/realtime_service.dart';
 import 'providers.dart';
 import 'session_controller.dart';
 import 'state_providers.dart';
+import 'device_clock.dart';
 
 final backgroundSyncSetupErrorProvider = Provider<String?>((ref) => null);
 
@@ -46,6 +48,10 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         builder: (context, state, child) => AppShell(child: child),
         routes: [
           GoRoute(path: '/pos', builder: (context, state) => const PosScreen()),
+          GoRoute(
+            path: '/recipes',
+            builder: (context, state) => const RecipeScreen(),
+          ),
           GoRoute(
             path: '/orders',
             builder: (context, state) => const OrdersScreen(),
@@ -100,26 +106,27 @@ class _JouCoffeeAppState extends ConsumerState<JouCoffeeApp> {
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authControllerProvider);
-    final scheme = ColorScheme.fromSeed(
-      seedColor: _brandDark,
-      brightness: Brightness.light,
-      primary: _brandDark,
-      secondary: _accentPeach,
-      tertiary: _price,
-      surface: _surface,
-      error: _dangerText,
-    ).copyWith(
-      onPrimary: Colors.white,
-      onSecondary: _menuName,
-      onSurface: _textMain,
-      onSurfaceVariant: _textMuted,
-      primaryContainer: _accentPeach,
-      onPrimaryContainer: _menuName,
-      secondaryContainer: _accentPeach,
-      onSecondaryContainer: _menuName,
-      outline: _border,
-      outlineVariant: _border,
-    );
+    final scheme =
+        ColorScheme.fromSeed(
+          seedColor: _brandDark,
+          brightness: Brightness.light,
+          primary: _brandDark,
+          secondary: _accentPeach,
+          tertiary: _price,
+          surface: _surface,
+          error: _dangerText,
+        ).copyWith(
+          onPrimary: Colors.white,
+          onSecondary: _menuName,
+          onSurface: _textMain,
+          onSurfaceVariant: _textMuted,
+          primaryContainer: _accentPeach,
+          onPrimaryContainer: _menuName,
+          secondaryContainer: _accentPeach,
+          onSecondaryContainer: _menuName,
+          outline: _border,
+          outlineVariant: _border,
+        );
     if (!auth.ready) {
       return MaterialApp(
         theme: ThemeData(colorScheme: scheme, useMaterial3: true),
@@ -153,7 +160,7 @@ class _JouCoffeeAppState extends ConsumerState<JouCoffeeApp> {
           bodyMedium: TextStyle(color: _textMain, fontSize: 15),
           bodySmall: TextStyle(color: _textMuted, fontSize: 13),
           labelLarge: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-        ),
+        ).apply(fontSizeDelta: 2),
         cardTheme: CardThemeData(
           color: _surface,
           margin: EdgeInsets.zero,
@@ -175,7 +182,7 @@ class _JouCoffeeAppState extends ConsumerState<JouCoffeeApp> {
             foregroundColor: Colors.white,
             minimumSize: const Size(48, 48),
             textStyle: const TextStyle(
-              fontSize: 16,
+              fontSize: 18,
               fontWeight: FontWeight.w700,
             ),
             shape: RoundedRectangleBorder(
@@ -264,10 +271,10 @@ class _JouCoffeeAppState extends ConsumerState<JouCoffeeApp> {
           ),
           labelStyle: const TextStyle(
             color: _textMain,
-            fontSize: 15,
+            fontSize: 17,
             fontWeight: FontWeight.w600,
           ),
-          hintStyle: const TextStyle(color: _textMuted, fontSize: 15),
+          hintStyle: const TextStyle(color: _textMuted, fontSize: 17),
         ),
       ),
       routerConfig: ref.watch(appRouterProvider),
@@ -301,6 +308,12 @@ class _AppShellState extends ConsumerState<AppShell>
       '/pos',
       Icons.point_of_sale_outlined,
       Icons.point_of_sale,
+    ),
+    _Destination(
+      'Resep',
+      '/recipes',
+      Icons.menu_book_outlined,
+      Icons.menu_book,
     ),
     _Destination(
       'Pesanan',
@@ -395,6 +408,7 @@ class _AppShellState extends ConsumerState<AppShell>
         _invalidateRealtimeData();
       }
       if (event.name == 'qris_payment_received') {
+        _invalidateRealtimeData();
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Pembayaran QRIS berhasil dikonfirmasi.'),
@@ -423,6 +437,7 @@ class _AppShellState extends ConsumerState<AppShell>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _invalidateRealtimeData();
       unawaited(_syncPendingOrders(showResult: false));
     }
   }
@@ -433,6 +448,7 @@ class _AppShellState extends ConsumerState<AppShell>
     try {
       final count = await ref.read(posRepositoryProvider).syncPendingOrders();
       ref.invalidate(pendingOrdersProvider);
+      if (count > 0) ref.invalidate(reportDataProvider);
       if (showResult && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -467,14 +483,65 @@ class _AppShellState extends ConsumerState<AppShell>
     ref.invalidate(accountDataProvider);
   }
 
+  Future<void> _selectOutlet(
+    String outletId,
+    List<Map<String, dynamic>> outlets,
+  ) async {
+    final session = ref.read(authControllerProvider).session;
+    if (session == null || session.isOffline) return;
+    if ((await ref.read(appDatabaseProvider).getPendingOrders()).isNotEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Sinkronkan pesanan tertunda sebelum pindah outlet.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    final selectedOutlet = outlets.firstWhere(
+      (outlet) => outlet['id'] == outletId,
+    );
+    if (session.outletId == outletId) return;
+    try {
+      await ref
+          .read(authControllerProvider.notifier)
+          .selectOutlet(outletId, selectedOutlet['name'] as String);
+      await ref.read(appDatabaseProvider).clearCachedCatalog();
+      _invalidateRealtimeData();
+    } on Exception catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Gagal memilih outlet: ${apiErrorMessage(error)}'),
+          ),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authControllerProvider);
     final isAdmin =
         auth.session?.role == 'admin' || auth.session?.role == 'super_admin';
-    final destinations = _allDestinations
-        .where((item) => item.path != '/management' || isAdmin)
-        .toList();
+    final isCashier = auth.session?.role == 'kasir';
+    final isSuperAdmin = auth.session?.role == 'super_admin';
+    final outlets = isSuperAdmin
+        ? ref.watch(outletsProvider).asData?.value ?? const []
+        : const <Map<String, dynamic>>[];
+    final selectedOutlet = outlets.where(
+      (outlet) => outlet['id'] == auth.session?.outletId,
+    );
+    final selectedOutletName = selectedOutlet.isEmpty
+        ? auth.session?.outletName
+        : selectedOutlet.first['name'] as String;
+    final destinations = _allDestinations.where((item) {
+      if (item.path == '/management') return isAdmin;
+      if (item.path == '/recipes') return isCashier;
+      return true;
+    }).toList();
     final currentPath = GoRouterState.of(context).uri.path;
     var selectedIndex = destinations.indexWhere(
       (item) => item.path == currentPath,
@@ -495,15 +562,28 @@ class _AppShellState extends ConsumerState<AppShell>
             Icon(Icons.coffee, color: Theme.of(context).colorScheme.primary),
             const SizedBox(width: 9),
             Expanded(
-              child: Text(
-                'Jou Coffee',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurface,
-                  fontWeight: FontWeight.w700,
-                  fontSize: 18,
-                ),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Jou Coffee',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurface,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 20,
+                    ),
+                  ),
+                  if (selectedOutletName != null)
+                    Text(
+                      selectedOutletName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                ],
               ),
             ),
             if (!isCompact) ...[
@@ -548,6 +628,33 @@ class _AppShellState extends ConsumerState<AppShell>
           ],
         ),
         actions: [
+          if (isSuperAdmin)
+            PopupMenuButton<String>(
+              tooltip: auth.session?.isOffline == true
+                  ? 'Pemilihan outlet perlu koneksi'
+                  : 'Pilih outlet',
+              enabled: auth.session?.isOffline != true && outlets.isNotEmpty,
+              onSelected: (outletId) => _selectOutlet(outletId, outlets),
+              itemBuilder: (context) => [
+                for (final outlet in outlets)
+                  PopupMenuItem(
+                    value: outlet['id'] as String,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            outlet['name'] as String,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (outlet['id'] == auth.session?.outletId)
+                          const Icon(Icons.check, size: 18),
+                      ],
+                    ),
+                  ),
+              ],
+              icon: const Icon(Icons.store_outlined),
+            ),
           if (backgroundSyncError != null)
             Tooltip(
               message: backgroundSyncError,
@@ -568,9 +675,7 @@ class _AppShellState extends ConsumerState<AppShell>
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : Icon(
-                      hasNetwork == false
-                          ? Icons.sync_disabled
-                          : Icons.sync,
+                      hasNetwork == false ? Icons.sync_disabled : Icons.sync,
                       color: hasNetwork == false
                           ? Theme.of(context).colorScheme.onSurfaceVariant
                           : Theme.of(context).colorScheme.primary,
@@ -583,10 +688,14 @@ class _AppShellState extends ConsumerState<AppShell>
               child: Center(
                 child: Text(
                   auth.session!.name,
-                  style: const TextStyle(fontSize: 13),
+                  style: const TextStyle(fontSize: 15),
                 ),
               ),
             ),
+          Padding(
+            padding: EdgeInsets.only(right: isCompact ? 8 : 16),
+            child: Center(child: DeviceClock(compact: isCompact)),
+          ),
         ],
       ),
       body: LayoutBuilder(
@@ -641,8 +750,7 @@ class _AppShellState extends ConsumerState<AppShell>
                             child: Icon(item.icon),
                           )
                         : Icon(item.icon),
-                    selectedIcon:
-                        item.path == '/orders' && pendingQrCount > 0
+                    selectedIcon: item.path == '/orders' && pendingQrCount > 0
                         ? Badge(
                             label: Text('$pendingQrCount'),
                             child: Icon(item.selectedIcon),
