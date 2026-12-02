@@ -78,6 +78,10 @@ class AppDatabase extends _$AppDatabase {
     return row?.payload;
   }
 
+  Future<void> clearCachedCatalog() {
+    return delete(cachedCatalogs).go();
+  }
+
   Future<void> enqueueOrder(String key, String payload) {
     return into(pendingOrders).insertOnConflictUpdate(
       PendingOrdersCompanion.insert(

@@ -183,6 +183,71 @@ def _serialize_order(order):
     return result
 
 
+def _parse_decimal(value, default):
+    try:
+        result = Decimal(str(default if value is None else value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return result if result.is_finite() else None
+
+
+def _order_response_data(order):
+    return {
+        "id": order.id,
+        "order_no": order.order_no,
+        "status": order.status,
+        "total": float(order.total)
+    }
+
+
+def _idempotent_order_response(idempotency_key, error):
+    db.session.rollback()
+    existing = Order.query.filter_by(idempotency_key=idempotency_key).first()
+    if not existing:
+        raise error
+    return api_response(
+        _order_response_data(existing),
+        "Order sudah diproses (idempotent)"
+    )
+
+
+def _serialize_order(order):
+    result = _order_response_data(order)
+    result.update({
+        "source": order.source,
+        "order_type": order.order_type,
+        "payment_status": order.payment_status,
+        "subtotal": float(order.subtotal),
+        "discount": float(order.discount),
+        "created_at": order.created_at.isoformat() if order.created_at else None,
+        "items": [{
+            "id": item.id,
+            "menu_id": item.menu_id,
+            "variant_id": item.variant_id,
+            "item_name": item.item_name,
+            "quantity": float(item.quantity),
+            "unit_price": float(item.unit_price),
+            "discount": float(item.discount),
+            "subtotal": float(item.subtotal),
+            "notes": item.notes,
+            "modifiers": [{
+                "modifier_id": modifier.modifier_id,
+                "modifier_name": modifier.modifier_name,
+                "price": float(modifier.price)
+            } for modifier in item.modifiers]
+        } for item in order.items],
+        "payments": [{
+            "id": payment.id,
+            "payment_method": payment.payment_method,
+            "amount": float(payment.amount),
+            "change_amount": float(payment.change_amount),
+            "status": payment.status,
+            "paid_at": payment.paid_at.isoformat() if payment.paid_at else None
+        } for payment in order.payments]
+    })
+    return result
+
+
 def generate_order_number(device_id="K01"):
     """
     Format: JOU-{device_code}-{YYYYMMDD}-{sequence:04d}
