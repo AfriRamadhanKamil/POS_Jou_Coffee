@@ -38,9 +38,12 @@ class RealtimeService {
     for (final event in const [
       'qr_order_pending',
       'qris_payment_received',
+      'order_created',
       'order_approved',
       'order_status_updated',
       'order_rejected',
+      'order_voided',
+      'data_changed',
     ]) {
       _socket.on(event, (payload) {
         _events.add(RealtimeEvent(name: event, payload: payload));

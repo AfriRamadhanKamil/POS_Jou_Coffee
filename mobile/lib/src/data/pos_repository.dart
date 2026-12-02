@@ -173,6 +173,7 @@ class MenuProduct {
     required this.price,
     required this.available,
     required this.variants,
+    this.temperatureType = 'PILIHAN',
   });
 
   final String id;
@@ -180,12 +181,14 @@ class MenuProduct {
   final double price;
   final bool available;
   final List<MenuVariant> variants;
+  final String temperatureType;
 
   factory MenuProduct.fromJson(Map<String, dynamic> json) => MenuProduct(
     id: json['id'] as String? ?? '',
     name: json['name'] as String? ?? 'Menu',
     price: (json['base_price'] as num?)?.toDouble() ?? 0,
     available: json['is_available'] as bool? ?? true,
+    temperatureType: json['temperature_type'] as String? ?? 'PILIHAN',
     variants: (json['variants'] as List<dynamic>? ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(MenuVariant.fromJson)
@@ -303,6 +306,7 @@ class CartLine {
     required this.variant,
     required this.modifiers,
     required this.quantity,
+    this.temperatureType = 'HOT',
     this.notes,
   });
 
@@ -310,6 +314,7 @@ class CartLine {
   final MenuVariant? variant;
   final List<MenuModifier> modifiers;
   final int quantity;
+  final String temperatureType;
   final String? notes;
 
   double get unitPrice =>
@@ -322,6 +327,7 @@ class CartLine {
     variant: variant,
     modifiers: modifiers,
     quantity: value,
+    temperatureType: temperatureType,
     notes: notes,
   );
 
@@ -330,6 +336,7 @@ class CartLine {
     variant: variant,
     modifiers: modifiers,
     quantity: quantity,
+    temperatureType: temperatureType,
     notes: value,
   );
 }

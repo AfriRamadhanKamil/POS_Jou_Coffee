@@ -1,17 +1,18 @@
 from decimal import Decimal
 from decimal import InvalidOperation
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from flask import Blueprint, request, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
 from sqlalchemy.exc import IntegrityError
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from app.extensions import db, socketio
 from app.common.response import api_response, error_response
+from app.common.date_ranges import parse_report_period, serialize_utc_datetime
 from app.common.auth import role_required, verify_password, ALL_ROLES, ROLE_ADMIN, ROLE_SUPER_ADMIN
 from app.auth.models import User, AuditLog
 from app.catalog.models import Menu, MenuVariant, Modifier, SalesChannel, MenuChannelPrice
 from app.orders.models import (
-    Order, OrderItem, OrderItemModifier, Payment, OrderStatusLog, Table,
+    Order, OrderItem, OrderItemModifier, Payment, OrderStatusLog, ReceiptTemplate, Table,
     STATUS_AWAITING_PAYMENT, STATUS_PENDING_APPROVAL, STATUS_APPROVED,
     STATUS_PREPARING, STATUS_READY, STATUS_COMPLETED, STATUS_REJECTED,
     STATUS_EXPIRED, STATUS_CANCELLED,
@@ -20,10 +21,166 @@ from app.orders.models import (
     TYPE_DINE_IN, TYPE_TAKE_AWAY, TYPE_DELIVERY
 )
 from app.inventory.services import (
-    InsufficientStockError, deduct_stock_for_order, return_stock_for_void
+    InsufficientStockError, deduct_stock_for_order, return_stock_for_void,
+    calculate_menu_cogs
 )
 
 orders_bp = Blueprint("orders", __name__, url_prefix="/api/v1/orders")
+
+_DEFAULT_RECEIPT_TEMPLATE = {
+    "store_name": "JOU COFFEE",
+    "address": "",
+    "phone": "",
+    "header_text": "",
+    "footer_text": "",
+    "additional_note": "",
+}
+_RECEIPT_TEMPLATE_LIMITS = {
+    "store_name": 100,
+    "address": 255,
+    "phone": 32,
+    "header_text": 500,
+    "footer_text": 500,
+    "additional_note": 500,
+}
+
+
+def _parse_decimal(value, default):
+    try:
+        result = Decimal(str(default if value is None else value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return result if result.is_finite() else None
+
+
+def _receipt_template_data(template=None):
+    if template is None:
+        return dict(_DEFAULT_RECEIPT_TEMPLATE)
+    return {
+        key: getattr(template, key)
+        for key in _DEFAULT_RECEIPT_TEMPLATE
+    }
+
+
+@orders_bp.route("/receipt-template", methods=["GET"])
+@jwt_required()
+@role_required(*ALL_ROLES)
+def get_receipt_template():
+    template = ReceiptTemplate.query_active().first()
+    return api_response(_receipt_template_data(template))
+
+
+@orders_bp.route("/receipt-template", methods=["PUT"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def update_receipt_template():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Data template struk tidak valid", 400)
+    if set(data) - set(_DEFAULT_RECEIPT_TEMPLATE):
+        return error_response("Data template struk berisi kolom tidak dikenal", 400)
+
+    updates = {}
+    for key, value in data.items():
+        if not isinstance(value, str):
+            return error_response(f"{key} harus berupa teks", 400)
+        value = value.strip()
+        if len(value) > _RECEIPT_TEMPLATE_LIMITS[key]:
+            return error_response(
+                f"{key} maksimal {_RECEIPT_TEMPLATE_LIMITS[key]} karakter",
+                400,
+            )
+        if key == "store_name" and not value:
+            return error_response("Nama toko wajib diisi", 400)
+        updates[key] = value
+    if not updates:
+        return error_response("Tidak ada pengaturan struk yang diperbarui", 400)
+
+    template = ReceiptTemplate.query_active().first()
+    if template is None:
+        template = ReceiptTemplate(
+            **_DEFAULT_RECEIPT_TEMPLATE,
+            created_by=get_jwt_identity(),
+        )
+        db.session.add(template)
+    for key, value in updates.items():
+        setattr(template, key, value)
+    db.session.commit()
+    return api_response(
+        _receipt_template_data(template),
+        "Tampilan struk berhasil disimpan",
+    )
+
+
+def _order_response_data(order):
+    return {
+        "id": order.id,
+        "order_no": order.order_no,
+        "status": order.status,
+        "order_type": order.order_type,
+        "table_number": (
+            order.table_number
+            or (order.table.table_number if order.table else None)
+        ),
+        "total": float(order.total)
+    }
+
+
+def _idempotent_order_response(idempotency_key, error):
+    db.session.rollback()
+    existing = Order.query.filter_by(idempotency_key=idempotency_key).first()
+    if not existing:
+        raise error
+    return api_response(
+        _order_response_data(existing),
+        "Order sudah diproses (idempotent)"
+    )
+
+
+def _serialize_order(order):
+    result = _order_response_data(order)
+    result.update({
+        "source": order.source,
+        "order_type": order.order_type,
+        "customer_name": order.customer_name,
+        "customer_phone": order.customer_phone,
+        "table_number": (
+            order.table_number
+            or (order.table.table_number if order.table else None)
+        ),
+        "payment_status": order.payment_status,
+        "subtotal": float(order.subtotal),
+        "discount": float(order.discount),
+        "created_at": (
+            serialize_utc_datetime(order.created_at)
+            if order.created_at else None
+        ),
+        "items": [{
+            "id": item.id,
+            "menu_id": item.menu_id,
+            "variant_id": item.variant_id,
+            "item_name": item.item_name,
+            "quantity": float(item.quantity),
+            "unit_price": float(item.unit_price),
+            "discount": float(item.discount),
+            "subtotal": float(item.subtotal),
+            "notes": item.notes,
+            "modifiers": [{
+                "modifier_id": modifier.modifier_id,
+                "modifier_name": modifier.modifier_name,
+                "price": float(modifier.price)
+            } for modifier in item.modifiers]
+        } for item in order.items],
+        "payments": [{
+            "id": payment.id,
+            "payment_method": payment.payment_method,
+            "amount": float(payment.amount),
+            "change_amount": float(payment.change_amount),
+            "status": payment.status,
+            "paid_at": payment.paid_at.isoformat() if payment.paid_at else None
+        } for payment in order.payments]
+    })
+    return result
 
 
 def _parse_decimal(value, default):
@@ -179,7 +336,21 @@ def create_order():
             )
         source = SOURCE_ONLINE
     table_id = data.get("table_id")
-    customer_name = data.get("customer_name")
+    table_number = data.get("table_number")
+    if table_number is not None:
+        if not isinstance(table_number, str) or not table_number.strip():
+            return error_response("Nomor meja tidak valid", 400)
+        table_number = table_number.strip()
+        if len(table_number) > 50:
+            return error_response("Nomor meja maksimal 50 karakter", 400)
+    customer_name = str(data.get("customer_name") or "").strip()
+    if not customer_name or len(customer_name) > 100:
+        return error_response("Nama pelanggan wajib diisi (maksimal 100 karakter)", 400)
+    customer_phone = data.get("customer_phone")
+    if customer_phone is not None:
+        if not isinstance(customer_phone, str) or len(customer_phone.strip()) > 32:
+            return error_response("Nomor HP maksimal 32 karakter", 400)
+        customer_phone = customer_phone.strip() or None
     shift_id = data.get("shift_id")
     items_data = data.get("items", [])
 
@@ -208,6 +379,13 @@ def create_order():
         menu = Menu.query_active().filter_by(id=it["menu_id"].strip()).first()
         if not menu or not menu.is_active or not menu.is_available:
             return error_response(f"Menu pada item {index} tidak tersedia", 404)
+        temperature_type = str(it.get("temperature_type", "HOT")).upper()
+        if temperature_type not in {"HOT", "ICED"}:
+            return error_response(f"Tipe suhu item {index} tidak valid", 400)
+        if menu.temperature_type == "HOT_ONLY" and temperature_type != "HOT":
+            return error_response(f"Menu pada item {index} hanya tersedia Hot", 400)
+        if menu.temperature_type == "ICED_ONLY" and temperature_type != "ICED":
+            return error_response(f"Menu pada item {index} hanya tersedia Iced", 400)
 
         qty = _parse_decimal(it.get("quantity"), 1)
         unit_price = _parse_decimal(it.get("unit_price"), 0)
@@ -282,6 +460,7 @@ def create_order():
         order_item = OrderItem(
             menu_id=it["menu_id"].strip(),
             variant_id=variant.id if variant else None,
+            temperature_type=temperature_type,
             item_name=(
                 f"{menu.name} - {variant.name}"
                 if variant else menu.name
@@ -290,6 +469,7 @@ def create_order():
             unit_price=unit_price,
             discount=item_discount,
             subtotal=item_subtotal,
+            hpp_at_transaction=calculate_menu_cogs(menu.id, temperature_type),
             notes=it.get("notes")
         )
 
@@ -384,6 +564,7 @@ def create_order():
         source=source,
         order_type=order_type,
         table_id=table_id,
+        table_number=table_number,
         channel_id=channel_id,
         external_order_id=external_order_id,
         status=initial_status,
@@ -393,6 +574,7 @@ def create_order():
         platform_commission=platform_commission,
         total=total,
         customer_name=customer_name,
+        customer_phone=customer_phone,
         shift_id=shift_id,
         approved_by=user_id if initial_status == STATUS_APPROVED else None,
         approved_at=datetime.now(timezone.utc) if initial_status == STATUS_APPROVED else None,
@@ -576,6 +758,8 @@ def add_payment(order_id):
     order = db.session.get(Order, order_id)
     if not order:
         return error_response("Order tidak ditemukan", 404)
+    if order.source == SOURCE_QR and order.status != STATUS_PENDING_APPROVAL:
+        return error_response("Pesanan QR tidak menunggu pembayaran kasir", 409)
 
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -757,9 +941,14 @@ def list_pending_approval():
         "order_no": o.order_no,
         "order_type": o.order_type,
         "customer_name": o.customer_name,
-        "table_number": o.table.table_number if o.table else None,
+        "customer_phone": o.customer_phone,
+        "table_number": (
+            o.table_number or (o.table.table_number if o.table else None)
+        ),
         "total": float(o.total),
-        "created_at": o.created_at.isoformat() if o.created_at else None,
+        "payment_status": o.payment_status,
+        "payment_method": o.payments[-1].payment_method if o.payments else None,
+        "created_at": serialize_utc_datetime(o.created_at),
         "items": [{
             "item_name": item.item_name,
             "quantity": float(item.quantity),
@@ -786,6 +975,8 @@ def approve_order(order_id):
 
     if order.status != STATUS_PENDING_APPROVAL:
         return error_response(f"Order sudah dalam status {order.status}", 409)
+    if order.source == SOURCE_QR and order.payment_status != PAYMENT_PAID:
+        return error_response("Pesanan QR harus dibayar di kasir sebelum diterima", 409)
 
     order.status = STATUS_APPROVED
     order.approved_by = user_id
@@ -833,6 +1024,8 @@ def reject_order(order_id):
 
     if order.status != STATUS_PENDING_APPROVAL:
         return error_response(f"Order sudah dalam status {order.status}", 409)
+    if order.source == SOURCE_QR and order.payment_status == PAYMENT_PAID:
+        return error_response("Pesanan QR yang sudah dibayar tidak dapat ditolak", 409)
 
     order.status = STATUS_REJECTED
     order.rejection_reason = reason
@@ -852,4 +1045,174 @@ def reject_order(order_id):
     }, namespace="/ws")
 
     return api_response({"id": order.id, "status": order.status}, "Order ditolak")
+
+
+@orders_bp.route("/<order_id>/delete", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def delete_order_v3(order_id):
+    data = request.get_json(silent=True) or {}
+    pin = str(data.get("admin_pin", "")).strip()
+    if len(pin) != 6 or not pin.isdigit():
+        return error_response("PIN Admin 6 digit wajib diisi", 400)
+    admins = User.query.filter(
+        User.role.in_([ROLE_ADMIN, ROLE_SUPER_ADMIN]),
+        User.is_active.is_(True),
+    ).all()
+    approved_by = next((
+        admin for admin in admins
+        if admin.pin_hash and verify_password(admin.pin_hash, pin)
+    ), None)
+    if not approved_by:
+        return error_response("PIN Admin tidak valid", 401)
+    order = Order.query.filter_by(id=order_id).first()
+    if not order or order.deleted_at is not None:
+        return error_response("Pesanan tidak ditemukan", 404)
+    old_values = f"status={order.status}, total={order.total}"
+    if order.status in {STATUS_APPROVED, STATUS_PREPARING, STATUS_READY, STATUS_COMPLETED}:
+        return_stock_for_void(order)
+    order.soft_delete()
+    db.session.add(AuditLog(
+        user_id=approved_by.id,
+        action="DELETE",
+        entity="Order",
+        entity_id=order.id,
+        old_values=old_values,
+        new_values="deleted=true",
+        ip_address=request.remote_addr,
+    ))
+    db.session.commit()
+    return api_response({"id": order.id}, "Pesanan berhasil dihapus")
+
+
+@orders_bp.route("/<order_id>/edit", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def edit_order_v3(order_id):
+    order = Order.query.filter_by(id=order_id).first()
+    if not order or order.deleted_at is not None:
+        return error_response("Pesanan tidak ditemukan", 404)
+    data = request.get_json(silent=True) or {}
+    old_values = (
+        f"customer_name={order.customer_name}, total={order.total}, "
+        f"discount={order.discount}"
+    )
+    if "customer_name" in data:
+        customer_name = str(data["customer_name"]).strip()
+        if not customer_name or len(customer_name) > 100:
+            return error_response("Nama pelanggan wajib diisi", 400)
+        order.customer_name = customer_name
+    if "discount" in data:
+        discount = _parse_decimal(data["discount"], None)
+        if discount is None or discount < 0 or discount > order.subtotal:
+            return error_response("Diskon tidak valid", 400)
+        order.discount = discount
+    if "items" in data:
+        if not isinstance(data["items"], list) or not data["items"]:
+            return error_response("Daftar item tidak valid", 400)
+        if order.status in {STATUS_APPROVED, STATUS_PREPARING, STATUS_READY, STATUS_COMPLETED}:
+            return_stock_for_void(order)
+        for old_item in list(order.items):
+            db.session.delete(old_item)
+        db.session.flush()
+        subtotal = Decimal("0.00")
+        new_items = []
+        for item_data in data["items"]:
+            if not isinstance(item_data, dict):
+                return error_response("Format item tidak valid", 400)
+            menu = Menu.query_active().filter_by(id=item_data.get("menu_id")).first()
+            if not menu:
+                return error_response("Menu tidak ditemukan", 404)
+            quantity = _parse_decimal(item_data.get("quantity"), 1)
+            unit_price = _parse_decimal(item_data.get("unit_price"), menu.base_price)
+            item_discount = _parse_decimal(item_data.get("discount"), 0)
+            temperature = str(item_data.get("temperature_type", "HOT")).upper()
+            if (
+                quantity is None or quantity <= 0
+                or unit_price is None or unit_price < 0
+                or item_discount is None or item_discount < 0
+                or temperature not in {"HOT", "ICED"}
+            ):
+                return error_response("Data item tidak valid", 400)
+            line_subtotal = quantity * unit_price - item_discount
+            subtotal += line_subtotal
+            new_items.append(OrderItem(
+                order_id=order.id,
+                menu_id=menu.id,
+                item_name=menu.name,
+                quantity=quantity,
+                unit_price=unit_price,
+                discount=item_discount,
+                subtotal=line_subtotal,
+                temperature_type=temperature,
+                hpp_at_transaction=calculate_menu_cogs(menu.id, temperature),
+                notes=item_data.get("notes"),
+            ))
+        for new_item in new_items:
+            order.items.append(new_item)
+        order.subtotal = subtotal
+    order.total = order.subtotal - order.discount
+    if order.status in {STATUS_APPROVED, STATUS_PREPARING, STATUS_READY, STATUS_COMPLETED}:
+        deduct_stock_for_order(order)
+    db.session.add(AuditLog(
+        user_id=get_jwt_identity(),
+        action="EDIT",
+        entity="Order",
+        entity_id=order.id,
+        old_values=old_values,
+        new_values=f"customer_name={order.customer_name}, total={order.total}, discount={order.discount}",
+        ip_address=request.remote_addr,
+    ))
+    db.session.commit()
+    return api_response(_serialize_order(order), "Pesanan berhasil diedit")
+
+
+@orders_bp.route("/reset-sales", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def reset_sales_v3():
+    data = request.get_json(silent=True) or {}
+    pin = str(data.get("admin_pin", "")).strip()
+    if len(pin) != 6 or not pin.isdigit():
+        return error_response("PIN Admin 6 digit wajib diisi", 400)
+    admins = User.query.filter(
+        User.role.in_([ROLE_ADMIN, ROLE_SUPER_ADMIN]),
+        User.is_active.is_(True),
+    ).all()
+    approved_by = next((
+        admin for admin in admins
+        if admin.pin_hash and verify_password(admin.pin_hash, pin)
+    ), None)
+    if not approved_by:
+        return error_response("PIN Admin tidak valid", 401)
+    query = Order.query.filter(Order.deleted_at.is_(None))
+    try:
+        start, end = parse_report_period(
+            data.get("start_date"),
+            data.get("end_date"),
+            data.get("start_datetime"),
+            data.get("end_datetime"),
+        )
+    except ValueError as error:
+        return error_response(str(error), 400)
+    if start:
+        query = query.filter(Order.created_at >= start)
+    if end:
+        query = query.filter(Order.created_at < end)
+    count = 0
+    for order in query.all():
+        if order.status in {STATUS_APPROVED, STATUS_PREPARING, STATUS_READY, STATUS_COMPLETED}:
+            return_stock_for_void(order)
+        order.soft_delete()
+        count += 1
+    db.session.add(AuditLog(
+        user_id=approved_by.id,
+        action="RESET",
+        entity="Order",
+        old_values="active_orders",
+        new_values=f"deleted={count}",
+        ip_address=request.remote_addr,
+    ))
+    db.session.commit()
+    return api_response({"reset": count}, "Penjualan pada periode berhasil direset")
 

@@ -7,23 +7,16 @@ from app.common.auth import (
     role_required, hash_password,
     ROLE_KASIR, ROLE_ADMIN, ROLE_SUPER_ADMIN
 )
-from app.auth.models import User, Device, AuditLog
+from app.auth.models import User, Device, AuditLog, Role, Permission, UserPermission
 
 users_bp = Blueprint("users", __name__, url_prefix="/api/v1")
 
 
 @users_bp.route("/users", methods=["GET"])
 @jwt_required()
-@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+@role_required(ROLE_SUPER_ADMIN)
 def list_users():
-    claims = get_jwt()
-    current_role = claims.get("role")
-
-    query = User.query_active()
-    if current_role == ROLE_ADMIN:
-        # Admin can only see Kasir accounts
-        query = query.filter_by(role=ROLE_KASIR)
-
+    query = User.query_active().execution_options(include_all_outlets=True)
     users = query.all()
     result = [{
         "id": u.id,
@@ -31,6 +24,7 @@ def list_users():
         "name": u.name,
         "role": u.role,
         "is_active": u.is_active,
+        "outlet_id": u.outlet_id,
         "created_at": u.created_at.isoformat() if u.created_at else None
     } for u in users]
 
@@ -39,7 +33,7 @@ def list_users():
 
 @users_bp.route("/users", methods=["POST"])
 @jwt_required()
-@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+@role_required(ROLE_SUPER_ADMIN)
 def create_user():
     claims = get_jwt()
     current_role = claims.get("role")
@@ -54,18 +48,22 @@ def create_user():
     if not username or not password or not name:
         return error_response("Username, password, dan nama wajib diisi", 400)
 
-    # Permission check on role creation
-    if current_role == ROLE_ADMIN and role != ROLE_KASIR:
-        return error_response("Admin hanya dapat mengelola akun Kasir", 403)
-
-    # Enforce only 1 active Kasir account as stated in PRD
-    if role == ROLE_KASIR:
-        existing_kasir = User.query_active().filter_by(role=ROLE_KASIR).first()
-        if existing_kasir:
-            return error_response("Hanya diperbolehkan 1 akun Kasir aktif. Silakan edit akun Kasir yang sudah ada.", 400)
+    if current_role != ROLE_SUPER_ADMIN:
+        return error_response("Hanya Super Admin yang dapat mengelola akun", 403)
 
     if User.query.filter_by(username=username).first():
         return error_response("Username sudah terdaftar", 400)
+
+    from app.common.models import Outlet
+
+    outlet_id = data.get("outlet_id")
+    if outlet_id:
+        outlet = Outlet.query_active().filter_by(
+            id=outlet_id,
+            is_active=True,
+        ).first()
+        if not outlet:
+            return error_response("Outlet tidak ditemukan atau tidak aktif", 404)
 
     user = User(
         username=username,
@@ -73,7 +71,8 @@ def create_user():
         pin_hash=hash_password(str(pin)) if pin else None,
         name=name,
         role=role,
-        is_active=True
+        is_active=True,
+        outlet_id=outlet_id or None,
     )
     db.session.add(user)
     db.session.commit()
@@ -82,18 +81,21 @@ def create_user():
         "id": user.id,
         "username": user.username,
         "name": user.name,
-        "role": user.role
+        "role": user.role,
+        "outlet_id": user.outlet_id,
     }, "User berhasil dibuat", 201)
 
 
 @users_bp.route("/users/<user_id>", methods=["PATCH"])
 @jwt_required()
-@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+@role_required(ROLE_SUPER_ADMIN)
 def update_user(user_id):
     claims = get_jwt()
     current_role = claims.get("role")
 
-    user = User.query.get(user_id)
+    user = User.query.execution_options(include_all_outlets=True).filter_by(
+        id=user_id
+    ).first()
     if not user or user.deleted_at is not None:
         return error_response("User tidak ditemukan", 404)
 
@@ -109,19 +111,36 @@ def update_user(user_id):
         user.pin_hash = hash_password(str(data["pin"]))
     if "is_active" in data:
         user.is_active = bool(data["is_active"])
+    if "outlet_id" in data:
+        from app.common.models import Outlet
+
+        outlet = Outlet.query_active().filter_by(
+            id=data["outlet_id"],
+            is_active=True,
+        ).first()
+        if not outlet:
+            return error_response("Outlet tidak ditemukan atau tidak aktif", 404)
+        user.outlet_id = outlet.id
 
     db.session.commit()
-    return api_response({"id": user.id, "username": user.username, "name": user.name}, "User berhasil diperbarui")
+    return api_response({
+        "id": user.id,
+        "username": user.username,
+        "name": user.name,
+        "outlet_id": user.outlet_id,
+    }, "User berhasil diperbarui")
 
 
 @users_bp.route("/users/<user_id>", methods=["DELETE"])
 @jwt_required()
-@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+@role_required(ROLE_SUPER_ADMIN)
 def delete_user(user_id):
     claims = get_jwt()
     current_role = claims.get("role")
 
-    user = User.query.get(user_id)
+    user = User.query.execution_options(include_all_outlets=True).filter_by(
+        id=user_id
+    ).first()
     if not user or user.deleted_at is not None:
         return error_response("User tidak ditemukan", 404)
 
@@ -207,4 +226,73 @@ def list_audit_logs():
         "created_at": l.created_at.isoformat() if l.created_at else None
     } for l in logs]
     return api_response(result)
+
+
+@users_bp.route("/roles", methods=["GET"])
+@jwt_required()
+@role_required(ROLE_SUPER_ADMIN)
+def list_roles():
+    roles = Role.query_active().order_by(Role.name).all()
+    if not roles:
+        return api_response([
+            {"name": ROLE_KASIR, "is_builtin": True},
+            {"name": ROLE_ADMIN, "is_builtin": True},
+            {"name": ROLE_SUPER_ADMIN, "is_builtin": True},
+        ])
+    return api_response([{
+        "id": role.id,
+        "name": role.name,
+        "is_builtin": role.is_builtin,
+    } for role in roles])
+
+
+@users_bp.route("/roles", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_SUPER_ADMIN)
+def create_role():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name", "")).strip()
+    if not name or len(name) > 50:
+        return error_response("Nama role wajib diisi dan maksimal 50 karakter", 400)
+    if Role.query_active().filter(db.func.lower(Role.name) == name.lower()).first():
+        return error_response("Role sudah tersedia", 409)
+    role = Role(name=name, is_builtin=False)
+    db.session.add(role)
+    db.session.commit()
+    return api_response({"id": role.id, "name": role.name}, "Role berhasil dibuat", 201)
+
+
+@users_bp.route("/permissions", methods=["GET"])
+@jwt_required()
+@role_required(ROLE_SUPER_ADMIN)
+def list_permissions():
+    permissions = Permission.query_active().order_by(Permission.page, Permission.action).all()
+    return api_response([{
+        "id": permission.id,
+        "page": permission.page,
+        "action": permission.action,
+        "code": permission.code,
+    } for permission in permissions])
+
+
+@users_bp.route("/users/<user_id>/permissions", methods=["PUT"])
+@jwt_required()
+@role_required(ROLE_SUPER_ADMIN)
+def set_user_permissions(user_id):
+    user = User.query_active().filter_by(id=user_id).first()
+    if not user:
+        return error_response("Akun tidak ditemukan", 404)
+    data = request.get_json(silent=True) or {}
+    permission_ids = data.get("permission_ids", [])
+    if not isinstance(permission_ids, list):
+        return error_response("permission_ids harus berupa daftar", 400)
+    permissions = Permission.query_active().filter(Permission.id.in_(permission_ids)).all()
+    if len(permissions) != len(set(permission_ids)):
+        return error_response("Ada hak akses yang tidak valid", 400)
+    for relation in UserPermission.query.filter_by(user_id=user.id).all():
+        relation.soft_delete()
+    for permission in permissions:
+        db.session.add(UserPermission(user_id=user.id, permission_id=permission.id))
+    db.session.commit()
+    return api_response({"permission_ids": [permission.id for permission in permissions]}, "Hak akses diperbarui")
 

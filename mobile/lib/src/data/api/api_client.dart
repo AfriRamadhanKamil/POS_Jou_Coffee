@@ -47,6 +47,9 @@ class ApiClient {
             final request = error.requestOptions
               ..headers['Authorization'] = 'Bearer $accessToken'
               ..extra['retried'] = true;
+            if (_outletId != null) {
+              request.headers['X-Outlet-ID'] = _outletId;
+            }
             handler.resolve(await dio.fetch<Object?>(request));
           } on DioException catch (refreshError) {
             if (refreshError.response == null) {
@@ -68,6 +71,7 @@ class ApiClient {
     defaultValue: 'http://10.0.2.2:5000/api/v1',
   );
   String? _refreshToken;
+  String? _outletId;
   Future<void> Function(String accessToken)? onAccessTokenRefreshed;
   Future<void> Function()? onSessionExpired;
 
@@ -81,6 +85,16 @@ class ApiClient {
     dio.options.headers.remove('Authorization');
     if (accessToken != null && accessToken.isNotEmpty) {
       dio.options.headers['Authorization'] = 'Bearer $accessToken';
+    } else {
+      setOutletId(null);
+    }
+  }
+
+  void setOutletId(String? outletId) {
+    _outletId = outletId;
+    dio.options.headers.remove('X-Outlet-ID');
+    if (outletId != null && outletId.isNotEmpty) {
+      dio.options.headers['X-Outlet-ID'] = outletId;
     }
   }
 
@@ -136,6 +150,24 @@ class ApiClient {
     Map<String, Object?>? body,
   }) async {
     return unwrap(await dio.post<Object?>(path, data: body));
+  }
+
+  Future<Map<String, dynamic>> patchData(
+    String path, {
+    Map<String, Object?>? body,
+  }) async {
+    return unwrap(await dio.patch<Object?>(path, data: body));
+  }
+
+  Future<Map<String, dynamic>> putData(
+    String path, {
+    Map<String, Object?>? body,
+  }) async {
+    return unwrap(await dio.put<Object?>(path, data: body));
+  }
+
+  Future<Map<String, dynamic>> deleteData(String path) async {
+    return unwrap(await dio.delete<Object?>(path));
   }
 }
 

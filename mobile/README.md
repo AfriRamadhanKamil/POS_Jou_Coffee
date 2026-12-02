@@ -25,7 +25,7 @@ layouts.
 
 `API_BASE_URL` is used for login, catalog, orders, reports, management,
 payments, and Socket.IO notifications. `QR_MENU_BASE_URL` is the address
-embedded in table QR codes; start the PWA with
+embedded in customer menu QR codes; start the PWA with
 `npm.cmd run dev -- --host 0.0.0.0` and make sure customers' phones can reach
 that address. See [the QR Menu README](../../qr-menu/README.md).
 
@@ -62,3 +62,9 @@ Socket.IO notifications are wired into the app. iOS currently retries
 synchronization when the app returns to the foreground; periodic iOS background
 execution and Firebase push notifications require native project configuration
 and are not enabled by the starter project.
+
+Admins can configure one receipt template per outlet in **Kelola → Manajemen
+Cetak Struk**. The store name, address, phone, header, footer, and note appear
+on POS and QR-order receipts. The receipt timestamp is generated automatically
+at print time; the last fetched template is cached locally per outlet for
+printing while offline.

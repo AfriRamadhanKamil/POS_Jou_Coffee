@@ -1,13 +1,16 @@
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required
+from sqlalchemy.exc import IntegrityError
+from urllib.parse import urlsplit
 from app.extensions import db
 from app.common.response import api_response, error_response
 from app.common.auth import role_required, ROLE_ADMIN, ROLE_SUPER_ADMIN, ALL_ROLES
 from app.catalog.models import (
     Category, Menu, MenuVariant, ModifierGroup, Modifier,
-    SalesChannel, MenuChannelPrice
+    SalesChannel, MenuChannelPrice, PricingSetting
 )
+from app.inventory.services import calculate_menu_cogs
 
 catalog_bp = Blueprint("catalog", __name__, url_prefix="/api/v1")
 
@@ -20,6 +23,60 @@ def _non_negative_decimal(value):
     if not amount.is_finite() or amount < 0:
         return None
     return amount
+
+
+def _parse_delivery_url(value):
+    if value is None:
+        return True, None
+    if not isinstance(value, str):
+        return False, None
+    url = value.strip()
+    if not url:
+        return True, None
+    try:
+        parsed = urlsplit(url)
+        parsed.port
+    except ValueError:
+        return False, None
+    if (
+        len(url) > 2048
+        or parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return False, None
+    return True, url
+
+
+def _next_menu_code():
+    used_codes = {
+        code
+        for (code,) in db.session.query(Menu.menu_code).filter(
+            Menu.deleted_at.is_(None),
+            Menu.menu_code.isnot(None),
+        ).all()
+    }
+    sequences = [
+        int(code[1:])
+        for code in used_codes
+        if code.startswith("M") and code[1:].isdigit()
+    ]
+    sequence = max(sequences, default=0) + 1
+    code = f"M{sequence:04d}"
+    while code in used_codes:
+        sequence += 1
+        code = f"M{sequence:04d}"
+    return code
+
+
+def _release_deleted_menu_code(menu_code):
+    retired_menus = Menu.query.filter(
+        Menu.menu_code == menu_code,
+        Menu.deleted_at.isnot(None),
+    ).all()
+    for menu in retired_menus:
+        menu.menu_code = None
 
 
 # ==================== POS CATALOG (READ-ONLY) ====================
@@ -43,9 +100,10 @@ def get_pos_catalog():
             "sort_order": c.sort_order,
             "menus": [{
                 "id": m.id,
+                "menu_code": m.menu_code,
                 "name": m.name,
                 "description": m.description,
-                "image_url": m.image_url,
+                "temperature_type": m.temperature_type,
                 "base_price": float(m.base_price),
                 "is_available": m.is_available,
                 "variants": [{
@@ -105,10 +163,17 @@ def list_categories():
 @jwt_required()
 @role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
 def create_category():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Data kategori tidak valid", 400)
     name = data.get("name")
     if not isinstance(name, str) or not name.strip():
         return error_response("Nama kategori wajib diisi", 400)
+    if Category.query_active().filter(
+        db.func.lower(Category.name) == name.strip().lower(),
+        Category.is_active.is_(True),
+    ).first():
+        return error_response("Kategori sudah tersedia di outlet ini", 409)
     try:
         sort_order = int(data.get("sort_order", 0))
     except (TypeError, ValueError):
@@ -132,7 +197,9 @@ def update_category(category_id):
     if not category:
         return error_response("Kategori tidak ditemukan", 404)
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Data kategori tidak valid", 400)
     if "name" in data:
         category.name = data["name"].strip()
     if "sort_order" in data:
@@ -166,11 +233,15 @@ def list_menus():
     menus = Menu.query_active().all()
     result = [{
         "id": m.id,
+        "menu_code": m.menu_code,
         "category_id": m.category_id,
         "category_name": m.category.name if m.category else None,
         "name": m.name,
         "description": m.description,
+        "temperature_type": m.temperature_type,
         "base_price": float(m.base_price),
+        "hpp_hot": float(calculate_menu_cogs(m.id, "HOT")),
+        "hpp_iced": float(calculate_menu_cogs(m.id, "ICED")),
         "is_active": m.is_active,
         "is_available": m.is_available,
         "variants": [{
@@ -187,10 +258,14 @@ def list_menus():
 @jwt_required()
 @role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
 def create_menu():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Data menu tidak valid", 400)
     name = data.get("name")
     category_id = data.get("category_id")
     base_price = _non_negative_decimal(data.get("base_price", 0))
+    menu_code = str(data.get("menu_code", "")).strip() or _next_menu_code()
+    temperature_type = str(data.get("temperature_type", "PILIHAN")).upper()
     variants = data.get("variants", [])
 
     if not isinstance(name, str) or not name.strip() or not category_id:
@@ -199,6 +274,10 @@ def create_menu():
         return error_response("Kategori tidak ditemukan", 404)
     if base_price is None:
         return error_response("Harga menu tidak valid", 400)
+    if temperature_type not in {"PILIHAN", "HOT_ONLY", "ICED_ONLY"}:
+        return error_response("Tipe suhu tidak valid", 400)
+    if Menu.query_active().filter_by(menu_code=menu_code).first():
+        return error_response("Id Menu sudah digunakan", 409)
     if not isinstance(variants, list):
         return error_response("Daftar varian tidak valid", 400)
 
@@ -212,30 +291,43 @@ def create_menu():
             return error_response("Nama atau harga varian tidak valid", 400)
         parsed_variants.append((variant_name.strip(), adjustment, variant_data))
 
+    _release_deleted_menu_code(menu_code)
     menu = Menu(
+        menu_code=menu_code,
         name=name.strip(),
         category_id=category_id,
         description=data.get("description", ""),
-        image_url=data.get("image_url"),
+        temperature_type=temperature_type,
         base_price=base_price,
         is_active=bool(data.get("is_active", True)),
         is_available=bool(data.get("is_available", True))
     )
-    db.session.add(menu)
-    db.session.flush()
+    try:
+        db.session.add(menu)
+        db.session.flush()
 
-    # Add variants if provided
-    for variant_name, adjustment, variant_data in parsed_variants:
-        variant = MenuVariant(
-            menu_id=menu.id,
-            name=variant_name,
-            price_adjustment=adjustment,
-            is_active=bool(variant_data.get("is_active", True))
+        for variant_name, adjustment, variant_data in parsed_variants:
+            variant = MenuVariant(
+                menu_id=menu.id,
+                name=variant_name,
+                price_adjustment=adjustment,
+                is_active=bool(variant_data.get("is_active", True))
+            )
+            db.session.add(variant)
+
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return error_response(
+            "ID menu sudah digunakan. Muat ulang data lalu coba lagi.",
+            409
         )
-        db.session.add(variant)
 
-    db.session.commit()
-    return api_response({"id": menu.id, "name": menu.name}, "Menu berhasil dibuat", 201)
+    return api_response({
+        "id": menu.id,
+        "name": menu.name,
+        "menu_code": menu.menu_code
+    }, "Menu berhasil dibuat", 201)
 
 
 @catalog_bp.route("/menus/<menu_id>", methods=["PATCH"])
@@ -257,10 +349,24 @@ def update_menu(menu_id):
         ).first():
             return error_response("Kategori tidak ditemukan", 404)
         menu.category_id = data["category_id"]
+    if "menu_code" in data:
+        menu_code = str(data["menu_code"] or "").strip() or None
+        if menu_code:
+            duplicate = Menu.query_active().filter(
+                Menu.menu_code == menu_code,
+                Menu.id != menu.id
+            ).first()
+            if duplicate:
+                return error_response("Id Menu sudah digunakan", 409)
+            _release_deleted_menu_code(menu_code)
+        menu.menu_code = menu_code
+    if "temperature_type" in data:
+        temperature_type = str(data["temperature_type"]).upper()
+        if temperature_type not in {"PILIHAN", "HOT_ONLY", "ICED_ONLY"}:
+            return error_response("Tipe suhu tidak valid", 400)
+        menu.temperature_type = temperature_type
     if "description" in data:
         menu.description = data["description"]
-    if "image_url" in data:
-        menu.image_url = data["image_url"]
     if "base_price" in data:
         base_price = _non_negative_decimal(data["base_price"])
         if base_price is None:
@@ -283,9 +389,111 @@ def delete_menu(menu_id):
     if not menu:
         return error_response("Menu tidak ditemukan", 404)
 
+    menu.menu_code = None
     menu.soft_delete()
     db.session.commit()
     return api_response(None, "Menu berhasil dihapus")
+
+
+def _round_auto_price(amount, rounding):
+    amount = Decimal(str(amount))
+    if rounding in {"OTOMATIS", "100"}:
+        return (amount / Decimal("100")).quantize(Decimal("1"), rounding=ROUND_CEILING) * Decimal("100")
+    step = Decimal(rounding)
+    if step <= 0:
+        return amount
+    return (amount / step).quantize(Decimal("1"), rounding=ROUND_CEILING) * step
+
+
+@catalog_bp.route("/pricing-setting", methods=["GET"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def get_pricing_setting():
+    setting = PricingSetting.query_active().order_by(PricingSetting.created_at.desc()).first()
+    if not setting:
+        return api_response({
+            "auto_price_enabled": False,
+            "markup_percent": 0.0,
+            "rounding": "OTOMATIS",
+        })
+    return api_response({
+        "auto_price_enabled": setting.auto_price_enabled,
+        "markup_percent": float(setting.markup_percent),
+        "rounding": setting.rounding,
+    })
+
+
+@catalog_bp.route("/pricing-setting", methods=["PUT"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def save_pricing_setting():
+    data = request.get_json(silent=True) or {}
+    auto_price_enabled = bool(data.get("auto_price_enabled", False))
+    markup = _non_negative_decimal(data.get("markup_percent", 0))
+    rounding = str(data.get("rounding", "OTOMATIS")).upper()
+    if markup is None:
+        return error_response("Persentase markup tidak valid", 400)
+    if rounding not in {"OTOMATIS", "100", "500", "1000", "5000", "10000"}:
+        return error_response("Pembulatan tidak valid", 400)
+    old = PricingSetting.query_active().all()
+    for item in old:
+        item.soft_delete()
+    setting = PricingSetting(
+        auto_price_enabled=auto_price_enabled,
+        markup_percent=markup,
+        rounding=rounding,
+    )
+    db.session.add(setting)
+    db.session.flush()
+
+    preview = []
+    if auto_price_enabled:
+        for menu in Menu.query_active().filter_by(is_active=True).all():
+            hot = calculate_menu_cogs(menu.id, "HOT")
+            iced = calculate_menu_cogs(menu.id, "ICED")
+            base = max(hot, iced) if menu.temperature_type == "PILIHAN" else (
+                iced if menu.temperature_type == "ICED_ONLY" else hot
+            )
+            if menu.temperature_type == "PILIHAN" or base > 0:
+                calculated = base * (Decimal("1") + markup / Decimal("100"))
+                menu.base_price = _round_auto_price(calculated, rounding)
+                preview.append({
+                    "menu_id": menu.id,
+                    "hpp": float(base),
+                    "price": float(menu.base_price),
+                })
+    db.session.commit()
+    return api_response({
+        "auto_price_enabled": setting.auto_price_enabled,
+        "markup_percent": float(setting.markup_percent),
+        "rounding": setting.rounding,
+        "preview": preview,
+    }, "Setting Harga Jual disimpan")
+
+
+@catalog_bp.route("/pricing-setting/recalculate", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def recalculate_all_menu_prices():
+    setting = PricingSetting.query_active().order_by(PricingSetting.created_at.desc()).first()
+    if not setting or not setting.auto_price_enabled:
+        return error_response("Mode perhitungan harga otomatis tidak aktif", 400)
+    count = 0
+    for menu in Menu.query_active().filter_by(is_active=True).all():
+        hot = calculate_menu_cogs(menu.id, "HOT")
+        iced = calculate_menu_cogs(menu.id, "ICED")
+        base = max(hot, iced) if menu.temperature_type == "PILIHAN" else (
+            iced if menu.temperature_type == "ICED_ONLY" else hot
+        )
+        if base <= 0:
+            continue
+        menu.base_price = _round_auto_price(
+            base * (Decimal("1") + setting.markup_percent / Decimal("100")),
+            setting.rounding,
+        )
+        count += 1
+    db.session.commit()
+    return api_response({"updated": count}, "Harga semua menu dihitung ulang")
 
 
 # ==================== SALES CHANNELS ====================
@@ -300,6 +508,7 @@ def list_channels():
         "name": ch.name,
         "code": ch.code,
         "commission_percent": float(ch.commission_percent),
+        "delivery_url": ch.delivery_url,
         "is_active": ch.is_active
     } for ch in channels])
 
@@ -312,11 +521,16 @@ def create_channel():
     name = data.get("name")
     code = data.get("code")
     commission_percent = _non_negative_decimal(data.get("commission_percent", 0))
+    delivery_url_valid, delivery_url = _parse_delivery_url(
+        data.get("delivery_url")
+    )
 
     if not isinstance(name, str) or not name.strip() or not isinstance(code, str) or not code.strip():
         return error_response("Nama dan kode channel wajib diisi", 400)
     if commission_percent is None or commission_percent > 100:
         return error_response("Persentase komisi harus antara 0 dan 100", 400)
+    if not delivery_url_valid:
+        return error_response("Link delivery harus berupa URL HTTP atau HTTPS", 400)
     code = code.strip()
     if SalesChannel.query.filter_by(code=code).first():
         return error_response("Kode channel sudah terdaftar", 409)
@@ -325,6 +539,7 @@ def create_channel():
         name=name.strip(),
         code=code,
         commission_percent=commission_percent,
+        delivery_url=delivery_url,
         is_active=bool(data.get("is_active", True))
     )
     db.session.add(channel)
@@ -532,7 +747,9 @@ def manage_channel(channel_id):
         db.session.commit()
         return api_response(None, "Channel dihapus")
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Data channel tidak valid", 400)
     if "name" in data:
         if not isinstance(data["name"], str) or not data["name"].strip():
             return error_response("Nama channel tidak valid", 400)
@@ -553,6 +770,16 @@ def manage_channel(channel_id):
         if commission_percent is None or commission_percent > 100:
             return error_response("Persentase komisi harus antara 0 dan 100", 400)
         channel.commission_percent = commission_percent
+    if "delivery_url" in data:
+        delivery_url_valid, delivery_url = _parse_delivery_url(
+            data["delivery_url"]
+        )
+        if not delivery_url_valid:
+            return error_response(
+                "Link delivery harus berupa URL HTTP atau HTTPS",
+                400
+            )
+        channel.delivery_url = delivery_url
     if "is_active" in data:
         channel.is_active = bool(data["is_active"])
     db.session.commit()

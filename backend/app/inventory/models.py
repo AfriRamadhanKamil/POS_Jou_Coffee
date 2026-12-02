@@ -1,7 +1,7 @@
 from sqlalchemy import Column, String, Boolean, Numeric, Text, ForeignKey, DateTime
 from sqlalchemy.orm import relationship
 from app.extensions import db
-from app.common.models import SyncBaseModel, get_utc_now
+from app.common.models import OutletScopedModel, SyncBaseModel, get_utc_now
 
 
 class Unit(SyncBaseModel):
@@ -11,7 +11,7 @@ class Unit(SyncBaseModel):
     symbol = Column(String(20), nullable=False)  # g, ml, pcs, shot
 
 
-class Ingredient(SyncBaseModel):
+class Ingredient(OutletScopedModel, SyncBaseModel):
     __tablename__ = "ingredients"
 
     name = Column(String(150), nullable=False)
@@ -25,11 +25,38 @@ class Ingredient(SyncBaseModel):
     balance = relationship("StockBalance", back_populates="ingredient", uselist=False)
 
 
-class Recipe(SyncBaseModel):
+class IngredientPackage(OutletScopedModel, SyncBaseModel):
+    __tablename__ = "ingredient_packages"
+
+    ingredient_id = Column(String(36), ForeignKey("ingredients.id"), nullable=False, index=True)
+    package_name = Column(String(150), nullable=False)
+    package_size = Column(Numeric(15, 4), nullable=False)
+    unit_symbol = Column(String(20), nullable=False)
+    package_price = Column(Numeric(15, 2), nullable=False)
+    unit_price = Column(Numeric(15, 4), nullable=False)
+    pushed_to_stock = Column(Boolean, default=False, nullable=False)
+    ingredient = relationship("Ingredient")
+
+
+class StockAddition(OutletScopedModel, SyncBaseModel):
+    __tablename__ = "stock_additions"
+
+    ingredient_id = Column(String(36), ForeignKey("ingredients.id"), nullable=False, index=True)
+    package_id = Column(String(36), ForeignKey("ingredient_packages.id"), nullable=True, index=True)
+    package_name = Column(String(150), nullable=False)
+    package_size = Column(Numeric(15, 4), nullable=False)
+    unit_symbol = Column(String(20), nullable=False)
+    package_price = Column(Numeric(15, 2), nullable=False)
+    unit_price = Column(Numeric(15, 4), nullable=False)
+    idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
+
+
+class Recipe(OutletScopedModel, SyncBaseModel):
     __tablename__ = "recipes"
 
     menu_id = Column(String(36), ForeignKey("menus.id"), nullable=False, index=True)
     variant_id = Column(String(36), ForeignKey("menu_variants.id"), nullable=True, index=True)
+    temperature_type = Column(String(20), default="UMUM", nullable=False)
     notes = Column(Text, nullable=True)
 
     menu = relationship("app.catalog.models.Menu", back_populates="recipes")
@@ -37,7 +64,7 @@ class Recipe(SyncBaseModel):
     items = relationship("RecipeItem", back_populates="recipe", cascade="all, delete-orphan")
 
 
-class RecipeItem(SyncBaseModel):
+class RecipeItem(OutletScopedModel, SyncBaseModel):
     __tablename__ = "recipe_items"
 
     recipe_id = Column(String(36), ForeignKey("recipes.id"), nullable=False, index=True)
@@ -48,7 +75,7 @@ class RecipeItem(SyncBaseModel):
     ingredient = relationship("Ingredient")
 
 
-class StockMovement(SyncBaseModel):
+class StockMovement(OutletScopedModel, SyncBaseModel):
     __tablename__ = "stock_movements"
 
     ingredient_id = Column(String(36), ForeignKey("ingredients.id"), nullable=False, index=True)
@@ -64,7 +91,7 @@ class StockMovement(SyncBaseModel):
     ingredient = relationship("Ingredient", back_populates="movements")
 
 
-class StockBalance(SyncBaseModel):
+class StockBalance(OutletScopedModel, SyncBaseModel):
     __tablename__ = "stock_balances"
 
     ingredient_id = Column(String(36), ForeignKey("ingredients.id"), unique=True, nullable=False, index=True)
@@ -74,7 +101,7 @@ class StockBalance(SyncBaseModel):
     ingredient = relationship("Ingredient", back_populates="balance")
 
 
-class Purchase(SyncBaseModel):
+class Purchase(OutletScopedModel, SyncBaseModel):
     __tablename__ = "purchases"
 
     invoice_no = Column(String(100), nullable=True)
@@ -87,7 +114,7 @@ class Purchase(SyncBaseModel):
     items = relationship("PurchaseItem", back_populates="purchase", cascade="all, delete-orphan")
 
 
-class PurchaseItem(SyncBaseModel):
+class PurchaseItem(OutletScopedModel, SyncBaseModel):
     __tablename__ = "purchase_items"
 
     purchase_id = Column(String(36), ForeignKey("purchases.id"), nullable=False, index=True)
@@ -100,7 +127,7 @@ class PurchaseItem(SyncBaseModel):
     ingredient = relationship("Ingredient")
 
 
-class StockOpname(SyncBaseModel):
+class StockOpname(OutletScopedModel, SyncBaseModel):
     __tablename__ = "stock_opnames"
 
     opname_no = Column(String(50), unique=True, nullable=False)
@@ -111,7 +138,7 @@ class StockOpname(SyncBaseModel):
     items = relationship("StockOpnameItem", back_populates="opname", cascade="all, delete-orphan")
 
 
-class StockOpnameItem(SyncBaseModel):
+class StockOpnameItem(OutletScopedModel, SyncBaseModel):
     __tablename__ = "stock_opname_items"
 
     opname_id = Column(String(36), ForeignKey("stock_opnames.id"), nullable=False, index=True)

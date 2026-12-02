@@ -17,6 +17,8 @@ class AppSession {
     required this.name,
     required this.role,
     required this.deviceId,
+    this.outletId,
+    this.outletName,
     this.isOffline = false,
   });
 
@@ -27,6 +29,8 @@ class AppSession {
   final String name;
   final String role;
   final String deviceId;
+  final String? outletId;
+  final String? outletName;
   final bool isOffline;
 
   factory AppSession.fromJson(Map<String, dynamic> json) => AppSession(
@@ -37,10 +41,12 @@ class AppSession {
     name: json['name'] as String,
     role: json['role'] as String,
     deviceId: json['device_id'] as String? ?? '',
+    outletId: json['outlet_id'] as String?,
+    outletName: json['outlet_name'] as String?,
     isOffline: json['is_offline'] as bool? ?? false,
   );
 
-  Map<String, Object> toJson() => {
+  Map<String, Object?> toJson() => {
     'access_token': accessToken,
     'refresh_token': refreshToken,
     'user_id': userId,
@@ -48,6 +54,8 @@ class AppSession {
     'name': name,
     'role': role,
     'device_id': deviceId,
+    'outlet_id': outletId,
+    'outlet_name': outletName,
     'is_offline': isOffline,
   };
 
@@ -56,10 +64,25 @@ class AppSession {
     refreshToken: refreshToken,
     userId: userId,
     username: username,
-    name: name,
+    name: this.name,
     role: role,
     deviceId: deviceId,
+    outletId: outletId,
+    outletName: outletName,
     isOffline: true,
+  );
+
+  AppSession withOutlet(String id, String selectedOutletName) => AppSession(
+    accessToken: accessToken,
+    refreshToken: refreshToken,
+    userId: userId,
+    username: username,
+    name: this.name,
+    role: role,
+    deviceId: deviceId,
+    outletId: id,
+    outletName: selectedOutletName,
+    isOffline: isOffline,
   );
 }
 
@@ -148,6 +171,7 @@ class AuthController extends Notifier<AuthState> {
       ref
           .read(apiClientProvider)
           .setSession(session.accessToken, session.refreshToken);
+      ref.read(apiClientProvider).setOutletId(session.outletId);
       state = AuthState(ready: true, session: session);
     } on FormatException {
       await storage.delete(key: 'jou_session');
@@ -229,6 +253,8 @@ class AuthController extends Notifier<AuthState> {
         name: user['name'] as String? ?? username.trim(),
         role: user['role'] as String? ?? 'kasir',
         deviceId: deviceId,
+        outletId: user['outlet_id'] as String?,
+        outletName: user['outlet_name'] as String?,
       );
       await storage.write(
         key: 'jou_session',
@@ -253,6 +279,7 @@ class AuthController extends Notifier<AuthState> {
       ref
           .read(apiClientProvider)
           .setSession(session.accessToken, session.refreshToken);
+      ref.read(apiClientProvider).setOutletId(session.outletId);
       state = AuthState(ready: true, session: session);
     } on DioException catch (error) {
       if (error.response == null ||
@@ -336,6 +363,7 @@ class AuthController extends Notifier<AuthState> {
       ref
           .read(apiClientProvider)
           .setSession(offlineSession.accessToken, offlineSession.refreshToken);
+      ref.read(apiClientProvider).setOutletId(offlineSession.outletId);
       await storage.write(
         key: 'jou_session',
         value: jsonEncode(offlineSession.toJson()),
@@ -365,6 +393,19 @@ class AuthController extends Notifier<AuthState> {
     if (state.session != null) {
       state = state.copyWith(session: AppSession.fromJson(session));
     }
+  }
+
+  Future<void> selectOutlet(String id, String name) async {
+    final session = state.session;
+    if (session == null || session.role != 'super_admin' || session.isOffline) {
+      throw StateError('Hanya Super Admin online yang dapat memilih outlet.');
+    }
+    final updatedSession = session.withOutlet(id, name);
+    await ref
+        .read(secureStorageProvider)
+        .write(key: 'jou_session', value: jsonEncode(updatedSession.toJson()));
+    ref.read(apiClientProvider).setOutletId(id);
+    state = state.copyWith(session: updatedSession);
   }
 }
 

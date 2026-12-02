@@ -1,8 +1,17 @@
 # Jou Coffee QR Menu
 
 QR menu web app for customers. It is built with React, TypeScript, Vite, and a
-PWA service worker. It opens from a table QR token at `/<token>` or with
-`/?token=<token>`.
+PWA service worker. It opens from a QR token at `/qr/<token>`, `/<token>`, or
+`/?token=<token>`. Customers can browse the menu and send an order to the
+cashier; payment is completed at the cashier. The QR form collects a customer
+name, an optional phone number, and an order type. Dine In and Take Away orders
+are sent to the cashier. Delivery choices redirect to the configured channel
+links.
+
+Admins configure channel links from **Manajemen > Manajemen QR**. Only active
+channels with a valid HTTP(S) delivery URL appear in the customer web app. The
+menu itself is loaded from the active menu catalog, so newly added active menu
+items are included automatically.
 
 ## Run locally
 
@@ -13,11 +22,12 @@ PWA service worker. It opens from a table QR token at `/<token>` or with
    terminal using the computer's IPv4 address.
 
 The Vite development server proxies `/api/v1` to the Flask API on the computer,
-so the phone's browser does not need a separate API URL. For a deployed app, set
-`VITE_API_BASE_URL` to the API base URL ending in `/api/v1`.
+and `/socket.io` to the Flask Socket.IO server, so the phone's browser does not
+need a separate API URL. Menu changes and watched QR-order status updates are
+pushed over Socket.IO while connected; the order status also has a slower API
+polling fallback. For a deployed app, set `VITE_API_BASE_URL` to the API base
+URL ending in `/api/v1` and allow Socket.IO traffic to the same server.
 
-The PWA caches the application shell only. The menu, order, and payment status
-always require a live API response; the web app never treats a payment as paid
-based on browser state. QRIS checkout requires valid Midtrans sandbox
-credentials for local testing and production credentials plus a completed
-end-to-end verification before public release.
+The PWA caches the application shell only. The menu and order status always
+require a live API response. Customer orders remain unpaid until a cashier
+records payment and prints the receipt.

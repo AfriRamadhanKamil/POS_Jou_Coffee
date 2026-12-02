@@ -1,10 +1,10 @@
 from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, Text
 from sqlalchemy.orm import relationship
 from app.extensions import db
-from app.common.models import SyncBaseModel, get_utc_now
+from app.common.models import OutletScopedModel, SyncBaseModel, get_utc_now
 
 
-class User(SyncBaseModel):
+class User(OutletScopedModel, SyncBaseModel):
     __tablename__ = "users"
 
     username = Column(String(50), unique=True, nullable=False, index=True)
@@ -15,6 +15,28 @@ class User(SyncBaseModel):
     is_active = Column(Boolean, default=True, nullable=False)
 
     devices = relationship("Device", back_populates="user", cascade="all, delete-orphan")
+
+
+class Role(SyncBaseModel):
+    __tablename__ = "roles"
+
+    name = Column(String(50), unique=True, nullable=False)
+    is_builtin = Column(Boolean, default=False, nullable=False)
+
+
+class Permission(SyncBaseModel):
+    __tablename__ = "permissions"
+
+    page = Column(String(50), nullable=False)
+    action = Column(String(20), nullable=False)
+    code = Column(String(100), unique=True, nullable=False)
+
+
+class UserPermission(SyncBaseModel):
+    __tablename__ = "user_permissions"
+
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    permission_id = Column(String(36), ForeignKey("permissions.id"), nullable=False, index=True)
 
 
 class Device(SyncBaseModel):
@@ -30,7 +52,7 @@ class Device(SyncBaseModel):
     user = relationship("User", back_populates="devices")
 
 
-class AuditLog(SyncBaseModel):
+class AuditLog(OutletScopedModel, SyncBaseModel):
     __tablename__ = "audit_logs"
 
     user_id = Column(String(36), nullable=True, index=True)

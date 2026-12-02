@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../app/providers.dart';
 import '../../data/api/api_client.dart';
@@ -8,20 +9,13 @@ import '../../data/api/api_client.dart';
 final accountDataProvider = FutureProvider<AccountData>((ref) async {
   final api = ref.watch(apiClientProvider);
   final shift = await api.getData('/shifts/current');
-  final expenses = await api.getData('/expenses');
-  return AccountData(
-    shift: shift.isEmpty ? null : shift,
-    expenses: (expenses['items'] as List<dynamic>? ?? const [])
-        .whereType<Map<String, dynamic>>()
-        .toList(),
-  );
+  return AccountData(shift: shift.isEmpty ? null : shift);
 });
 
 class AccountData {
-  const AccountData({required this.shift, required this.expenses});
+  const AccountData({required this.shift});
 
   final Map<String, dynamic>? shift;
-  final List<Map<String, dynamic>> expenses;
 }
 
 class AccountScreen extends ConsumerWidget {
@@ -29,187 +23,146 @@ class AccountScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final data = ref.watch(accountDataProvider);
     final session = ref.watch(authControllerProvider).session;
-    return data.when(
-      loading: () => const Center(child: CircularProgressIndicator()),
-      error: (error, stackTrace) => Column(
-        children: [
-          if (session != null)
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: _ProfileCard(
-                name: session.name,
-                username: session.username,
-                role: session.role,
-                deviceId: session.deviceId,
-                isOffline: session.isOffline,
+    if (session == null) {
+      return const Center(child: Text('Sesi akun tidak tersedia.'));
+    }
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text('Akun', style: Theme.of(context).textTheme.titleLarge),
+        const SizedBox(height: 12),
+        _ProfileCard(name: session.name, role: session.role),
+        const SizedBox(height: 12),
+        ref
+            .watch(accountDataProvider)
+            .when(
+              data: (data) => ShiftCard(
+                shift: data.shift,
+                onChanged: () => ref.invalidate(accountDataProvider),
               ),
-            ),
-          Expanded(
-            child: _AccountError(
-              error: error,
-              onRetry: () => ref.invalidate(accountDataProvider),
-            ),
-          ),
-        ],
-      ),
-      data: (account) => RefreshIndicator(
-        onRefresh: () => ref.refresh(accountDataProvider.future),
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            if (session != null) ...[
-              _ProfileCard(
-                name: session.name,
-                username: session.username,
-                role: session.role,
-                deviceId: session.deviceId,
-                isOffline: session.isOffline,
+              loading: () => const Card(
+                child: Padding(
+                  padding: EdgeInsets.all(20),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
               ),
-              const SizedBox(height: 12),
-            ],
-            Text(
-              'Kas dan pengeluaran',
-              style: Theme.of(
-                context,
-              ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 12),
-            _ShiftCard(
-              shift: account.shift,
-              onChanged: () => ref.invalidate(accountDataProvider),
-            ),
-            const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'Pengeluaran terbaru',
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Muat ulang',
-                          onPressed: () => ref.invalidate(accountDataProvider),
-                          icon: const Icon(Icons.refresh),
-                        ),
-                      ],
-                    ),
-                    if (account.expenses.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 12),
-                        child: Text('Belum ada pengeluaran.'),
-                      )
-                    else
-                      for (final expense in account.expenses.take(10))
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: const CircleAvatar(
-                            child: Icon(Icons.receipt_long_outlined),
-                          ),
-                          title: Text(
-                            expense['category_name'] as String? ??
-                                'Pengeluaran',
-                          ),
-                          subtitle: Text(
-                            expense['notes'] as String? ?? 'Tanpa catatan',
-                          ),
-                          trailing: Text(
-                            _rupiah(
-                              (expense['amount'] as num?)?.toDouble() ?? 0,
-                            ),
-                          ),
-                        ),
-                    const Divider(),
-                    const Text(
-                      'Pencatatan pengeluaran memerlukan kategori. Backend saat ini belum menyediakan endpoint daftar kategori pengeluaran.',
-                      style: TextStyle(fontSize: 12),
-                    ),
-                  ],
+              error: (error, stackTrace) => Card(
+                child: ListTile(
+                  leading: const Icon(Icons.cloud_off_outlined),
+                  title: const Text('Data shift belum dapat dimuat.'),
+                  subtitle: Text(apiErrorMessage(error)),
+                  trailing: IconButton(
+                    tooltip: 'Coba lagi',
+                    onPressed: () => ref.invalidate(accountDataProvider),
+                    icon: const Icon(Icons.refresh),
+                  ),
                 ),
               ),
             ),
-          ],
+        const SizedBox(height: 12),
+        Card(
+          child: Column(
+            children: [
+              ListTile(
+                leading: const Icon(Icons.devices_outlined),
+                title: const Text('Perangkat ini'),
+                subtitle: Text(
+                  '${session.isOffline ? 'Offline' : 'Online'} · ${session.deviceId}',
+                ),
+                trailing: Icon(
+                  session.isOffline
+                      ? Icons.cloud_off_outlined
+                      : Icons.cloud_done_outlined,
+                  color: session.isOffline
+                      ? Theme.of(context).colorScheme.onSurfaceVariant
+                      : const Color(0xff2e7d32),
+                ),
+              ),
+              const Divider(height: 1, indent: 16, endIndent: 16),
+              const ListTile(
+                leading: Icon(Icons.info_outline),
+                title: Text('Versi aplikasi'),
+                trailing: Text('2.1'),
+              ),
+            ],
+          ),
         ),
-      ),
+        const SizedBox(height: 16),
+        OutlinedButton.icon(
+          onPressed: () async {
+            final confirmed = await showDialog<bool>(
+              context: context,
+              builder: (context) => AlertDialog(
+                title: const Text('Keluar dari akun?'),
+                content: const Text(
+                  'Pesanan offline yang belum tersinkron tetap disimpan di perangkat.',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: const Text('Batal'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: const Text('Keluar'),
+                  ),
+                ],
+              ),
+            );
+            if (confirmed == true) {
+              await ref.read(authControllerProvider.notifier).logout();
+            }
+          },
+          icon: const Icon(Icons.logout),
+          label: const Text('Keluar'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: Theme.of(context).colorScheme.error,
+            side: BorderSide(color: Theme.of(context).colorScheme.error),
+            minimumSize: const Size.fromHeight(56),
+          ),
+        ),
+      ],
     );
   }
 }
 
-class _ProfileCard extends ConsumerWidget {
-  const _ProfileCard({
-    required this.name,
-    required this.username,
-    required this.role,
-    required this.deviceId,
-    required this.isOffline,
-  });
+class _ProfileCard extends StatelessWidget {
+  const _ProfileCard({required this.name, required this.role});
 
   final String name;
-  final String username;
   final String role;
-  final String deviceId;
-  final bool isOffline;
-
-  Future<void> _logout(BuildContext context, WidgetRef ref) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Keluar dari akun?'),
-        content: const Text(
-          'Pesanan offline yang belum tersinkron tetap disimpan di perangkat.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Batal'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Keluar'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) {
-      await ref.read(authControllerProvider.notifier).logout();
-    }
-  }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) => Card(
+  Widget build(BuildContext context) => Card(
     child: Padding(
       padding: const EdgeInsets.all(16),
       child: Row(
         children: [
-          const CircleAvatar(child: Icon(Icons.person_outline)),
-          const SizedBox(width: 12),
+          CircleAvatar(
+            radius: 32,
+            backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+            child: Text(
+              name.isEmpty ? '?' : name[0].toUpperCase(),
+              style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                color: Theme.of(context).colorScheme.onPrimaryContainer,
+              ),
+            ),
+          ),
+          const SizedBox(width: 14),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(name, style: Theme.of(context).textTheme.titleMedium),
-                Text('$username · ${_roleLabel(role)}'),
-                Text('Perangkat: $deviceId'),
-                if (isOffline)
-                  const Text(
-                    'Mode Offline',
-                    style: TextStyle(color: Colors.deepOrange),
-                  ),
+                const SizedBox(height: 4),
+                Chip(
+                  label: Text(_roleLabel(role)),
+                  visualDensity: VisualDensity.compact,
+                  side: BorderSide.none,
+                ),
               ],
             ),
-          ),
-          IconButton(
-            tooltip: 'Keluar',
-            onPressed: () => _logout(context, ref),
-            icon: const Icon(Icons.logout),
           ),
         ],
       ),
@@ -219,13 +172,13 @@ class _ProfileCard extends ConsumerWidget {
 
 String _roleLabel(String role) => switch (role) {
   'kasir' => 'Kasir',
-  'admin' => 'Admin',
+  'admin' => 'Admin/Owner',
   'super_admin' => 'Super Admin',
   _ => role,
 };
 
-class _ShiftCard extends ConsumerWidget {
-  const _ShiftCard({required this.shift, required this.onChanged});
+class ShiftCard extends ConsumerWidget {
+  const ShiftCard({required this.shift, required this.onChanged, super.key});
 
   final Map<String, dynamic>? shift;
   final VoidCallback onChanged;
@@ -236,7 +189,13 @@ class _ShiftCard extends ConsumerWidget {
     try {
       await ref
           .read(apiClientProvider)
-          .postData('/shifts/open', body: {'starting_cash': amount});
+          .postData(
+            '/shifts/open',
+            body: {
+              'starting_cash': amount,
+              'idempotency_key': const Uuid().v4(),
+            },
+          );
       onChanged();
     } on Exception catch (error) {
       if (context.mounted) _showError(context, apiErrorMessage(error));
@@ -251,7 +210,13 @@ class _ShiftCard extends ConsumerWidget {
     try {
       final result = await ref
           .read(apiClientProvider)
-          .postData('/shifts/$id/close', body: {'ending_cash_actual': amount});
+          .postData(
+            '/shifts/$id/close',
+            body: {
+              'ending_cash_actual': amount,
+              'idempotency_key': const Uuid().v4(),
+            },
+          );
       onChanged();
       if (context.mounted) {
         showDialog<void>(
@@ -277,38 +242,10 @@ class _ShiftCard extends ConsumerWidget {
   }
 
   Future<double?> _askAmount(BuildContext context, String title) async {
-    final controller = TextEditingController();
-    final value = await showDialog<double>(
+    return showDialog<double>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Nominal',
-            prefixText: 'Rp ',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Batal'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final amount =
-                  double.tryParse(controller.text.replaceAll('.', '')) ?? 0;
-              if (amount > 0) Navigator.pop(context, amount);
-            },
-            child: const Text('Simpan'),
-          ),
-        ],
-      ),
+      builder: (context) => _ShiftAmountDialog(title: title),
     );
-    controller.dispose();
-    return value;
   }
 
   Future<void> _recordMovement(BuildContext context, WidgetRef ref) async {
@@ -329,6 +266,7 @@ class _ShiftCard extends ConsumerWidget {
               'type': movement.type,
               'amount': movement.amount,
               'notes': movement.notes,
+              'idempotency_key': const Uuid().v4(),
             },
           );
       onChanged();
@@ -409,6 +347,53 @@ class _ShiftCard extends ConsumerWidget {
       ),
     );
   }
+}
+
+class _ShiftAmountDialog extends StatefulWidget {
+  const _ShiftAmountDialog({required this.title});
+
+  final String title;
+
+  @override
+  State<_ShiftAmountDialog> createState() => _ShiftAmountDialogState();
+}
+
+class _ShiftAmountDialogState extends State<_ShiftAmountDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.title),
+    content: TextField(
+      controller: _controller,
+      autofocus: true,
+      keyboardType: TextInputType.number,
+      decoration: const InputDecoration(
+        labelText: 'Nominal',
+        prefixText: 'Rp ',
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Batal'),
+      ),
+      FilledButton(
+        onPressed: () {
+          final amount =
+              double.tryParse(_controller.text.replaceAll('.', '')) ?? 0;
+          if (amount > 0) Navigator.pop(context, amount);
+        },
+        child: const Text('Simpan'),
+      ),
+    ],
+  );
 }
 
 class _CashMovement {
@@ -503,30 +488,6 @@ class _ValueRow extends StatelessWidget {
         Expanded(child: Text(label)),
         Text(value, style: const TextStyle(fontWeight: FontWeight.w600)),
       ],
-    ),
-  );
-}
-
-class _AccountError extends StatelessWidget {
-  const _AccountError({required this.error, required this.onRetry});
-
-  final Object error;
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) => Center(
-    child: Padding(
-      padding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Text('Data kas belum dapat dimuat.'),
-          const SizedBox(height: 8),
-          Text(apiErrorMessage(error), textAlign: TextAlign.center),
-          const SizedBox(height: 12),
-          OutlinedButton(onPressed: onRetry, child: const Text('Coba lagi')),
-        ],
-      ),
     ),
   );
 }

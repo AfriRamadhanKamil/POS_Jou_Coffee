@@ -128,7 +128,7 @@ Untuk QR Menu, buat aturan serupa dengan nama `Jou Coffee QR Menu (Private LAN)`
 
 Untuk development satu server, Redis tidak wajib: Socket.IO berjalan dalam proses backend. `REDIS_URL` digunakan untuk production, sedangkan `SOCKETIO_MESSAGE_QUEUE` hanya perlu diisi bila sengaja memakai Redis pada setup development multi-process.
 
-Backend lokal memakai Flask development server dan HTTP; jalankan hanya pada jaringan privat yang dipercaya. Kredensial contoh Midtrans pada `.env.example` bukan kredensial aktif. Pembayaran QRIS baru dapat dites setelah server key sandbox yang valid dikonfigurasi; jangan gunakan konfigurasi ini sebagai deployment production.
+Backend lokal memakai Flask development server dan HTTP; jalankan hanya pada jaringan privat yang dipercaya. Kredensial contoh Midtrans pada `.env.example` bukan kredensial aktif. Pesanan dari web QR dibayar di kasir; endpoint gateway QRIS yang tersisa hanya mendukung tagihan lama dan perlu server key sandbox valid untuk dites. Jangan gunakan konfigurasi ini sebagai deployment production.
 
 Production menolak konfigurasi yang tidak memiliki `DATABASE_URL` MySQL, `REDIS_URL`, `SECRET_KEY`, `JWT_SECRET_KEY`, `QR_HMAC_SECRET`, `PAYMENT_GATEWAY_SERVER_KEY`, dan `CORS_ORIGINS` khusus HTTPS. Rate limiting endpoint QR dan autentikasi menggunakan Redis production (`RATELIMIT_STORAGE_URI` dapat digunakan untuk override `REDIS_URL`). Secret aplikasi harus memiliki sedikitnya 32 karakter. HTTPS diasumsikan berakhir di satu reverse proxy tepercaya. Header keamanan ditambahkan ke respons; Sentry aktif bila `SENTRY_DSN` diatur. Simpan seluruh secret di environment/server secret manager, bukan di repository.
 
@@ -200,17 +200,17 @@ Set-Location .\backend
 - `POST /api/v1/orders/{id}/payments` — Catat pembayaran tunai / QRIS statis; wajib membawa `idempotency_key`
 - `POST /api/v1/orders/{id}/void` — Void transaksi (wajib PIN Admin, auto-revert stok)
 
-Diskon order di atas `MAX_ORDER_DISCOUNT_PERCENT` memerlukan token persetujuan singkat dari `POST /api/v1/auth/verify-pin` dengan `role: "admin"`; default batasnya 10% dan token berlaku 5 menit. QRIS statis dicatat pada audit log.
+Pesanan POS Dine In menerima `table_number` manual (maksimal 50 karakter), yang disimpan bersama order dan dicetak pada struk. Diskon order di atas `MAX_ORDER_DISCOUNT_PERCENT` memerlukan token persetujuan singkat dari `POST /api/v1/auth/verify-pin` dengan `role: "admin"`; default batasnya 10% dan token berlaku 5 menit. QRIS statis dicatat pada audit log.
 
 Pesanan `DELIVERY` wajib menyertakan `channel_id` dan `external_order_id`; harga diambil dari harga menu per channel, komisi dihitung server, dan ID eksternal yang sama tidak membuat order kedua.
 
 ### 3. QR Menu (Publik & Kasir)
-- `GET /api/v1/public/qr/{token}/menu` — Buka menu via QR meja tanpa login
-- `POST /api/v1/public/qr/{token}/orders` — Kirim pesanan QR pelanggan; dibatasi default 10 permintaan per menit per IP dan 60 per menit per meja (`QR_ORDER_RATE_LIMIT`, `QR_ORDER_TABLE_RATE_LIMIT`), serta menerima `Idempotency-Key` untuk retry aman
+- `GET /api/v1/public/qr/{token}/menu` — Buka menu pelanggan dan channel aktif yang memiliki `delivery_url` via QR tanpa login
+- `POST /api/v1/public/qr/{token}/orders` — Kirim pesanan Dine In / Take Away dengan nama pelanggan dan nomor HP opsional; pesanan dibayar di kasir, dibatasi default 10 permintaan per menit per IP dan 60 per menit per token QR (`QR_ORDER_RATE_LIMIT`, `QR_ORDER_TABLE_RATE_LIMIT`), serta menerima `Idempotency-Key` untuk retry aman
+- `PATCH /api/v1/channels/{id}` — Atur atau hapus `delivery_url` channel (URL HTTP/HTTPS); hanya link channel yang diatur yang tampil di web QR untuk pilihan Delivery
 - `GET /api/v1/public/orders/{id}/status` — Cek status pesanan pelanggan
-- `POST /api/v1/public/orders/{id}/pay` — Generate tagihan QRIS dinamis via Payment Gateway
-- `POST /api/v1/public/orders/{id}/create-payment` — Alias endpoint pembuatan tagihan QRIS
-- `POST /api/v1/public/orders/{id}/poll-payment` — Poll status gateway dengan rate limit, dipakai sebagai cadangan webhook
+- `POST /api/v1/orders/{id}/payments` — Kasir mencatat pembayaran tunai / QRIS statis; diperlukan sebelum menerima pesanan QR
+- `POST /api/v1/orders/{id}/approve` — Kasir menerima pesanan QR yang sudah dibayar
 - `POST /api/v1/public/payments/webhook` — Webhook otomatis terverifikasi dari gateway
 - `GET /api/v1/orders/pending-approval` — Inbox pesanan QR tunai untuk kasir
 - `POST /api/v1/orders/{id}/approve` — Kasir terima pesanan (auto-potong stok)
@@ -218,7 +218,7 @@ Pesanan `DELIVERY` wajib menyertakan `channel_id` dan `external_order_id`; harga
 
 Socket.IO namespace `/ws` memerlukan JWT access token saat koneksi (`auth: {token: ...}`); event `join_device` hanya dapat bergabung ke room perangkat pada device ID yang sama dengan token. Daftarkan token push FCM perangkat melalui `POST /api/v1/devices/fcm-token` dengan body `{"token":"..."}` dan access token perangkat. Pengiriman push aktif setelah `FCM_SERVICE_ACCOUNT_FILE` menunjuk file service account Firebase di server. Jika Firebase tidak tersedia, pesanan tetap tersimpan dan dapat diproses melalui inbox kasir.
 
-Gateway QRIS memakai provider Midtrans sandbox secara default. Provider dipilih melalui `PAYMENT_GATEWAY_PROVIDER`; integrasi provider berada di `app/payments/providers.py`. Tagihan hanya diterbitkan bila stok resep tersedia. Webhook diverifikasi dengan signature dan status API provider; callback duplikat idempoten, sedangkan status `expire`/`cancel`/`deny` menandai order `EXPIRED`. End-to-end sandbox masih memerlukan kredensial merchant valid dari environment dan callback webhook yang dapat dijangkau.
+Endpoint gateway QRIS hanya untuk pesanan lama dan memerlukan autentikasi kasir/admin; alur web QR baru tidak membuat tagihan. Provider default adalah Midtrans sandbox (`PAYMENT_GATEWAY_PROVIDER`); integrasinya berada di `app/payments/providers.py`. Tagihan hanya diterbitkan bila stok resep tersedia. Webhook diverifikasi dengan signature dan status API provider; callback duplikat idempoten, sedangkan status `expire`/`cancel`/`deny` menandai order `EXPIRED`. End-to-end sandbox masih memerlukan kredensial merchant valid dari environment dan callback webhook yang dapat dijangkau.
 
 ### 4. Inventori & Resep
 - `GET/POST /api/v1/ingredients` — Master bahan baku & saldo stok

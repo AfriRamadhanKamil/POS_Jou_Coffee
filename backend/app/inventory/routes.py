@@ -7,14 +7,17 @@ from flask_jwt_extended import jwt_required, get_jwt_identity
 from sqlalchemy.exc import IntegrityError
 from app.extensions import db
 from app.common.response import api_response, error_response
-from app.common.auth import role_required, ROLE_ADMIN, ROLE_SUPER_ADMIN
+from app.common.auth import role_required, ROLE_ADMIN, ROLE_SUPER_ADMIN, ALL_ROLES
+from app.common.auth import verify_password
+from app.auth.models import User
 from app.inventory.models import (
-    Unit, Ingredient, Recipe, RecipeItem, StockMovement,
+    Unit, Ingredient, IngredientPackage, StockAddition, Recipe, RecipeItem, StockMovement,
     StockBalance, Purchase, PurchaseItem, StockOpname, StockOpnameItem
 )
 from app.inventory.services import (
     InsufficientStockError, record_stock_movement, calculate_recipe_cogs
 )
+from app.catalog.models import Menu
 
 inventory_bp = Blueprint("inventory", __name__, url_prefix="/api/v1")
 
@@ -118,16 +121,25 @@ def delete_unit(unit_id):
 @jwt_required()
 @role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
 def list_ingredients():
-    ingredients = Ingredient.query_active().all()
+    ingredients = Ingredient.query_active().filter_by(is_active=True).all()
     result = [{
         "id": ing.id,
         "name": ing.name,
         "unit_id": ing.unit_id,
         "unit_symbol": ing.unit.symbol if ing.unit else None,
+        "is_active": ing.is_active,
         "min_stock": float(ing.min_stock),
-        "current_stock": float(ing.balance.current_stock) if ing.balance else 0.0,
+        "current_stock": (
+            float(ing.balance.current_stock)
+            if ing.balance and ing.balance.deleted_at is None
+            else 0.0
+        ),
         "last_purchase_price": float(ing.last_purchase_price),
-        "is_low_stock": (ing.balance.current_stock <= ing.min_stock) if ing.balance else True
+        "is_low_stock": (
+            ing.balance.current_stock <= ing.min_stock
+            if ing.balance and ing.balance.deleted_at is None
+            else True
+        )
     } for ing in ingredients]
     return api_response(result)
 
@@ -141,16 +153,64 @@ def list_stock_balances():
         "ingredient_id": ingredient.id,
         "ingredient_name": ingredient.name,
         "unit": ingredient.unit.symbol if ingredient.unit else None,
+        "last_purchase_price": float(ingredient.last_purchase_price),
         "current_stock": (
             float(ingredient.balance.current_stock)
-            if ingredient.balance else 0.0
+            if ingredient.balance and ingredient.balance.deleted_at is None
+            else 0.0
         ),
         "min_stock": float(ingredient.min_stock),
         "is_low_stock": (
             ingredient.balance.current_stock <= ingredient.min_stock
-            if ingredient.balance else True
+            if ingredient.balance and ingredient.balance.deleted_at is None
+            else True
         )
-    } for ingredient in ingredients])
+    } for ingredient in ingredients
+        if not ingredient.balance or ingredient.balance.deleted_at is None])
+
+
+@inventory_bp.route(
+    "/inventory/stock-balances/<ingredient_id>",
+    methods=["DELETE"]
+)
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def delete_stock_balance(ingredient_id):
+    ingredient = Ingredient.query_active().filter_by(id=ingredient_id).first()
+    if not ingredient:
+        return error_response("Data stok tidak ditemukan", 404)
+
+    balance = StockBalance.query.filter_by(
+        ingredient_id=ingredient.id
+    ).first()
+    if balance and balance.deleted_at is not None:
+        return error_response("Data stok tidak ditemukan", 404)
+    if not balance:
+        balance = StockBalance(
+            ingredient_id=ingredient.id,
+            current_stock=Decimal("0.0000")
+        )
+        db.session.add(balance)
+        db.session.flush()
+
+    if balance.current_stock != 0:
+        record_stock_movement(
+            ingredient_id=ingredient.id,
+            movement_type="KOREKSI",
+            quantity=-balance.current_stock,
+            reference_type="STOCK_ROW_DELETE",
+            reference_id=ingredient.id,
+            notes="Hapus baris stok",
+            idempotency_key=_movement_key(
+                "stock-row-delete",
+                ingredient.id,
+                uuid.uuid4().hex
+            ),
+            created_by=get_jwt_identity()
+        )
+    balance.soft_delete()
+    db.session.commit()
+    return api_response(None, "Baris stok berhasil dihapus")
 
 
 @inventory_bp.route("/ingredients", methods=["POST"])
@@ -193,7 +253,336 @@ def create_ingredient():
     return api_response({"id": ingredient.id, "name": ingredient.name}, "Bahan baku dibuat", 201)
 
 
+@inventory_bp.route("/ingredients/<ingredient_id>", methods=["PATCH"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def update_ingredient(ingredient_id):
+    ingredient = Ingredient.query_active().filter_by(id=ingredient_id).first()
+    if not ingredient:
+        return error_response("Bahan baku tidak ditemukan", 404)
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Data bahan baku tidak valid", 400)
+
+    if "name" in data:
+        name = data["name"]
+        if not isinstance(name, str) or not name.strip():
+            return error_response("Nama bahan baku wajib diisi", 400)
+        duplicate = Ingredient.query_active().filter(
+            db.func.lower(Ingredient.name) == name.strip().lower(),
+            Ingredient.id != ingredient.id
+        ).first()
+        if duplicate:
+            return error_response("Nama bahan baku sudah tersedia", 409)
+        ingredient.name = name.strip()
+
+    if "min_stock" in data:
+        try:
+            min_stock = Decimal(str(data["min_stock"]))
+        except (InvalidOperation, TypeError, ValueError):
+            return error_response("Stok minimum tidak valid", 400)
+        if not min_stock.is_finite() or min_stock < 0:
+            return error_response("Stok minimum tidak boleh negatif", 400)
+        ingredient.min_stock = min_stock
+
+    if "last_purchase_price" in data:
+        try:
+            last_purchase_price = Decimal(str(data["last_purchase_price"]))
+        except (InvalidOperation, TypeError, ValueError):
+            return error_response("Harga beli tidak valid", 400)
+        if not last_purchase_price.is_finite() or last_purchase_price < 0:
+            return error_response("Harga beli tidak boleh negatif", 400)
+        ingredient.last_purchase_price = last_purchase_price
+
+    if not data.keys() & {"name", "min_stock", "last_purchase_price"}:
+        return error_response("Tidak ada data bahan baku untuk diperbarui", 400)
+
+    db.session.commit()
+    return api_response(
+        {"id": ingredient.id, "name": ingredient.name},
+        "Bahan baku diperbarui"
+    )
+
+
+@inventory_bp.route("/ingredients/<ingredient_id>", methods=["DELETE"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def delete_ingredient(ingredient_id):
+    ingredient = Ingredient.query_active().filter_by(id=ingredient_id).first()
+    if not ingredient:
+        return error_response("Bahan baku tidak ditemukan", 404)
+
+    active_recipe = Recipe.query_active().join(RecipeItem).filter(
+        RecipeItem.ingredient_id == ingredient.id
+    ).first()
+    if active_recipe:
+        return error_response(
+            "Bahan baku masih digunakan dalam resep aktif",
+            409
+        )
+    if ingredient.balance and ingredient.balance.current_stock != 0:
+        return error_response(
+            "Saldo stok harus 0 sebelum bahan baku dihapus",
+            409
+        )
+
+    for package in IngredientPackage.query_active().filter_by(
+        ingredient_id=ingredient.id
+    ).all():
+        package.soft_delete()
+    ingredient.soft_delete()
+    db.session.commit()
+    return api_response(None, "Bahan baku berhasil dihapus")
+
+
+@inventory_bp.route("/ingredient-packages", methods=["GET"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def list_ingredient_packages():
+    packages = IngredientPackage.query_active().order_by(IngredientPackage.created_at.desc()).all()
+    return api_response([{
+        "id": package.id,
+        "ingredient_id": package.ingredient_id,
+        "ingredient_name": package.ingredient.name if getattr(package, "ingredient", None) else None,
+        "package_name": package.package_name,
+        "package_size": float(package.package_size),
+        "unit_symbol": package.unit_symbol,
+        "package_price": float(package.package_price),
+        "unit_price": float(package.unit_price),
+        "pushed_to_stock": package.pushed_to_stock,
+    } for package in packages])
+
+
+@inventory_bp.route("/ingredient-packages", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def create_ingredient_package():
+    data = request.get_json(silent=True) or {}
+    ingredient_id = str(data.get("ingredient_id", "")).strip()
+    package_name = str(data.get("package_name", "")).strip()
+    unit_symbol = str(data.get("unit_symbol", "")).lower()
+    try:
+        package_size = Decimal(str(data.get("package_size", 0)))
+        package_price = Decimal(str(data.get("package_price", 0)))
+    except (InvalidOperation, TypeError, ValueError):
+        return error_response("Isi kemasan atau harga kemasan tidak valid", 400)
+    if unit_symbol not in {"g", "ml", "pcs", "paket"}:
+        return error_response("Satuan isi harus gram, ml, pcs, atau Paket", 400)
+    if not ingredient_id or not package_name:
+        return error_response("Nama bahan dan nama kemasan wajib diisi", 400)
+    if not package_size.is_finite() or package_size <= 0 or not package_price.is_finite() or package_price < 0:
+        return error_response("Isi kemasan dan harga kemasan tidak valid", 400)
+    ingredient = Ingredient.query_active().filter_by(id=ingredient_id).first()
+    if not ingredient:
+        return error_response("Bahan baku tidak ditemukan", 404)
+    unit_price = package_price / package_size
+    package = IngredientPackage(
+        ingredient_id=ingredient.id,
+        package_name=package_name,
+        package_size=package_size,
+        unit_symbol=unit_symbol,
+        package_price=package_price,
+        unit_price=unit_price,
+    )
+    ingredient.last_purchase_price = unit_price
+    db.session.add(package)
+    db.session.commit()
+    return api_response({
+        "id": package.id,
+        "unit_price": float(unit_price),
+    }, "Kemasan bahan baku dibuat", 201)
+
+
+@inventory_bp.route("/ingredient-packages/<package_id>/push", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def push_ingredient_package(package_id):
+    package = IngredientPackage.query_active().filter_by(id=package_id).first()
+    if not package:
+        return error_response("Kemasan bahan baku tidak ditemukan", 404)
+    if package.pushed_to_stock:
+        return api_response({"id": package.id, "pushed": True}, "Kemasan sudah dipush ke stok")
+    package.pushed_to_stock = True
+    record_stock_movement(
+        ingredient_id=package.ingredient_id,
+        movement_type="MASUK",
+        quantity=package.package_size,
+        reference_type="PACKAGE_PUSH",
+        reference_id=package.id,
+        notes=f"Push kemasan {package.package_name}",
+        idempotency_key=_movement_key("package-push", package.id),
+        created_by=get_jwt_identity(),
+    )
+    db.session.commit()
+    return api_response({"id": package.id, "pushed": True}, "Kemasan dipush ke stok")
+
+
+@inventory_bp.route("/stock/add", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def add_stock_v3():
+    data = request.get_json(silent=True) or {}
+    ingredient_id = str(data.get("ingredient_id", "")).strip()
+    package_id = str(data.get("package_id", "")).strip()
+    idempotency_key = _idempotency_key(data)
+    if not idempotency_key:
+        return error_response("idempotency_key wajib diisi", 400)
+    prior = StockAddition.query.filter_by(idempotency_key=idempotency_key).first()
+    if prior:
+        return api_response({"id": prior.id}, "Tambah stok sudah dicatat (idempotent)")
+    package = None
+    if package_id:
+        package = IngredientPackage.query_active().filter_by(id=package_id).first()
+        if not package:
+            return error_response("Kemasan tidak ditemukan", 404)
+        ingredient_id = package.ingredient_id
+    ingredient = Ingredient.query_active().filter_by(id=ingredient_id).first()
+    if not ingredient:
+        return error_response("Bahan baku tidak ditemukan", 404)
+
+    if not package:
+        try:
+            package_size = Decimal(str(data.get("package_size", 0)))
+        except (InvalidOperation, TypeError, ValueError):
+            return error_response("Isi kemasan tidak valid", 400)
+        if not package_size.is_finite() or package_size <= 0:
+            return error_response("Isi kemasan tidak valid", 400)
+
+        unit_symbol = str(
+            data.get("unit_symbol")
+            or (ingredient.unit.symbol if ingredient.unit else "")
+        ).lower()
+        if not unit_symbol:
+            return error_response("Satuan bahan baku tidak ditemukan", 400)
+        package_name = str(data.get("package_name", "")).strip()
+        if data.get("package_price") is None:
+            unit_price = Decimal(str(ingredient.last_purchase_price))
+            package_price = package_size * unit_price
+        else:
+            try:
+                package_price = Decimal(str(data["package_price"]))
+            except (InvalidOperation, TypeError, ValueError):
+                return error_response("Harga kemasan tidak valid", 400)
+            if not package_price.is_finite() or package_price < 0:
+                return error_response("Harga kemasan tidak valid", 400)
+            unit_price = package_price / package_size
+        if not package_name:
+            size_label = format(package_size.normalize(), "f")
+            package_name = f"Isi {size_label} {unit_symbol}"
+        package = IngredientPackage(
+            ingredient_id=ingredient_id,
+            package_name=package_name,
+            package_size=package_size,
+            unit_symbol=unit_symbol,
+            package_price=package_price,
+            unit_price=unit_price,
+            pushed_to_stock=True,
+        )
+        db.session.add(package)
+        db.session.flush()
+    addition = StockAddition(
+        ingredient_id=ingredient.id,
+        package_id=package.id,
+        package_name=package.package_name,
+        package_size=package.package_size,
+        unit_symbol=package.unit_symbol,
+        package_price=package.package_price,
+        unit_price=package.unit_price,
+        idempotency_key=idempotency_key,
+        created_by=get_jwt_identity(),
+    )
+    db.session.add(addition)
+    record_stock_movement(
+        ingredient_id=ingredient.id,
+        movement_type="MASUK",
+        quantity=package.package_size,
+        reference_type="STOCK_ADDITION",
+        reference_id=addition.id,
+        notes=f"Tambah stok kemasan {package.package_name}",
+        idempotency_key=_movement_key("stock-add", idempotency_key),
+        created_by=get_jwt_identity(),
+    )
+    db.session.commit()
+    return api_response({"id": addition.id}, "Stok berhasil ditambah", 201)
+
+
+@inventory_bp.route("/stock/reset", methods=["POST"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def reset_stock_v3():
+    data = request.get_json(silent=True) or {}
+    pin = str(data.get("admin_pin", "")).strip()
+    if not pin:
+        return error_response("PIN Admin wajib diisi", 400)
+    idempotency_key = _idempotency_key(data)
+    if not idempotency_key:
+        return error_response("idempotency_key wajib diisi", 400)
+    user = db.session.get(User, get_jwt_identity())
+    if not user or not user.pin_hash or not verify_password(user.pin_hash, pin):
+        return error_response("PIN Admin tidak valid", 401)
+    prior = StockMovement.query.filter_by(idempotency_key=_movement_key("stock-reset", idempotency_key)).first()
+    if prior:
+        return api_response({"reset": True}, "Reset stok sudah diproses (idempotent)")
+    ingredient_id = data.get("ingredient_id")
+    ingredients = (
+        [Ingredient.query_active().filter_by(id=ingredient_id).first()]
+        if ingredient_id else
+        Ingredient.query_active().all()
+    )
+    for ingredient in ingredients:
+        if not ingredient or not ingredient.balance:
+            continue
+        current = ingredient.balance.current_stock
+        if current == 0:
+            continue
+        record_stock_movement(
+            ingredient_id=ingredient.id,
+            movement_type="KOREKSI",
+            quantity=-current,
+            reference_type="STOCK_RESET",
+            reference_id=idempotency_key,
+            notes="Reset Stok",
+            idempotency_key=_movement_key("stock-reset", idempotency_key, ingredient.id),
+            created_by=get_jwt_identity(),
+        )
+    db.session.commit()
+    return api_response({"reset": True}, "Stok berhasil direset")
+
+
 # ==================== RECIPES (BOM) ====================
+
+@inventory_bp.route("/recipes/guide", methods=["GET"])
+@jwt_required()
+@role_required(*ALL_ROLES)
+def list_recipe_guide():
+    recipes = Recipe.query_active().all()
+    result = []
+    for recipe in recipes:
+        menu = recipe.menu
+        if not menu or menu.deleted_at is not None or not menu.is_active:
+            continue
+        items = [{
+            "ingredient_id": item.ingredient_id,
+            "ingredient_name": item.ingredient.name,
+            "quantity": float(item.quantity),
+            "unit_symbol": item.ingredient.unit.symbol
+                if item.ingredient.unit else None,
+        } for item in recipe.items
+            if item.ingredient
+            and item.ingredient.deleted_at is None
+            and item.ingredient.is_active]
+        result.append({
+            "id": recipe.id,
+            "menu_name": menu.name,
+            "variant_name": recipe.variant.name
+                if recipe.variant and recipe.variant.deleted_at is None
+                else None,
+            "temperature_type": recipe.temperature_type,
+            "items": items,
+        })
+    return api_response(result)
+
 
 @inventory_bp.route("/recipes", methods=["GET"])
 @jwt_required()
@@ -206,6 +595,7 @@ def list_recipes():
         "menu_name": r.menu.name if r.menu else None,
         "variant_id": r.variant_id,
         "variant_name": r.variant.name if r.variant else None,
+        "temperature_type": r.temperature_type,
         "cogs": float(calculate_recipe_cogs(r)),
         "items": [{
             "ingredient_id": item.ingredient_id,
@@ -224,15 +614,34 @@ def create_or_update_recipe():
     data = request.get_json() or {}
     menu_id = data.get("menu_id")
     variant_id = data.get("variant_id")
+    temperature_type = str(data.get("temperature_type", "UMUM")).upper()
     items = data.get("items", [])
 
     if not menu_id or not items:
         return error_response("Menu dan daftar bahan resep wajib diisi", 400)
+    if temperature_type not in {"UMUM", "HOT_ONLY", "ICED_ONLY"}:
+        return error_response("Tipe resep tidak valid", 400)
+    menu = Menu.query_active().filter_by(id=menu_id).first()
+    if not menu:
+        return error_response("Menu tidak ditemukan", 404)
+    if menu.temperature_type == "HOT_ONLY" and temperature_type == "ICED_ONLY":
+        return error_response("Menu Hot Only tidak boleh punya resep Iced Only", 400)
+    if menu.temperature_type == "ICED_ONLY" and temperature_type == "HOT_ONLY":
+        return error_response("Menu Iced Only tidak boleh punya resep Hot Only", 400)
 
     # Check if recipe already exists for this menu + variant
-    recipe = Recipe.query_active().filter_by(menu_id=menu_id, variant_id=variant_id).first()
+    recipe = Recipe.query_active().filter_by(
+        menu_id=menu_id,
+        variant_id=variant_id,
+        temperature_type=temperature_type,
+    ).first()
     if not recipe:
-        recipe = Recipe(menu_id=menu_id, variant_id=variant_id, notes=data.get("notes"))
+        recipe = Recipe(
+            menu_id=menu_id,
+            variant_id=variant_id,
+            temperature_type=temperature_type,
+            notes=data.get("notes"),
+        )
         db.session.add(recipe)
         db.session.flush()
     else:
@@ -249,6 +658,19 @@ def create_or_update_recipe():
 
     db.session.commit()
     return api_response({"id": recipe.id, "cogs": float(calculate_recipe_cogs(recipe))}, "Resep disimpan", 200)
+
+
+@inventory_bp.route("/recipes/<recipe_id>", methods=["DELETE"])
+@jwt_required()
+@role_required(ROLE_ADMIN, ROLE_SUPER_ADMIN)
+def delete_recipe(recipe_id):
+    recipe = Recipe.query_active().filter_by(id=recipe_id).first()
+    if not recipe:
+        return error_response("Resep tidak ditemukan", 404)
+
+    recipe.soft_delete()
+    db.session.commit()
+    return api_response(None, "Resep berhasil dihapus")
 
 
 # ==================== STOCK MOVEMENTS (ADJUSTMENT / WASTE) ====================

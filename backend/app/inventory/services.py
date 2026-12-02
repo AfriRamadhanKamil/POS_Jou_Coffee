@@ -142,6 +142,8 @@ def record_stock_movement(ingredient_id: str, movement_type: str, quantity: Deci
     if not balance:
         balance = StockBalance(ingredient_id=ingredient_id, current_stock=Decimal("0.0000"))
         db.session.add(balance)
+    elif balance.deleted_at is not None:
+        balance.deleted_at = None
 
     new_stock = balance.current_stock + quantity
     if new_stock < 0:
@@ -175,17 +177,14 @@ def deduct_stock_for_order(order):
         return
 
     for item in order.items:
-        # Find recipe for menu_id and optional variant_id
-        recipe = Recipe.query_active().filter_by(
-            menu_id=item.menu_id,
-            variant_id=item.variant_id
-        ).first()
-
-        # Fallback to menu recipe without variant if not found
-        if not recipe and item.variant_id:
-            recipe = Recipe.query_active().filter_by(menu_id=item.menu_id, variant_id=None).first()
-
-        if recipe:
+        temperature = getattr(item, "temperature_type", "HOT")
+        temperature_recipe_type = f"{temperature}_ONLY"
+        recipe_types = ["UMUM", temperature_recipe_type]
+        recipes = Recipe.query_active().filter(
+            Recipe.menu_id == item.menu_id,
+            Recipe.temperature_type.in_(recipe_types)
+        ).all()
+        for recipe in recipes:
             for r_item in recipe.items:
                 deduction_qty = -1 * (r_item.quantity * Decimal(str(item.quantity)))
                 record_stock_movement(
@@ -208,14 +207,13 @@ def return_stock_for_void(order):
     Called when order is VOID / CANCELLED.
     """
     for item in order.items:
-        recipe = Recipe.query_active().filter_by(
-            menu_id=item.menu_id,
-            variant_id=item.variant_id
-        ).first()
-        if not recipe and item.variant_id:
-            recipe = Recipe.query_active().filter_by(menu_id=item.menu_id, variant_id=None).first()
-
-        if recipe:
+        temperature = getattr(item, "temperature_type", "HOT")
+        temperature_recipe_type = f"{temperature}_ONLY"
+        recipes = Recipe.query_active().filter(
+            Recipe.menu_id == item.menu_id,
+            Recipe.temperature_type.in_(["UMUM", temperature_recipe_type])
+        ).all()
+        for recipe in recipes:
             for r_item in recipe.items:
                 reversal_qty = r_item.quantity * Decimal(str(item.quantity))
                 record_stock_movement(
@@ -240,4 +238,16 @@ def calculate_recipe_cogs(recipe: Recipe) -> Decimal:
         if ing:
             total_cogs += r_item.quantity * ing.last_purchase_price
     return total_cogs
+
+
+def calculate_menu_cogs(menu_id: str, temperature_type: str) -> Decimal:
+    temperature_recipe_type = f"{temperature_type}_ONLY"
+    recipes = Recipe.query_active().filter(
+        Recipe.menu_id == menu_id,
+        Recipe.temperature_type.in_(["UMUM", temperature_recipe_type])
+    ).all()
+    total = Decimal("0.00")
+    for recipe in recipes:
+        total += calculate_recipe_cogs(recipe)
+    return total
 

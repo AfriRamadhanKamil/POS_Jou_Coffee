@@ -1,18 +1,24 @@
 import json
 import hashlib
+from datetime import datetime
 import pytest
 import redis
 from sqlalchemy.exc import OperationalError
 from app import create_app
 from app.extensions import db, socketio
 from app.common.auth import hash_password, ROLE_KASIR, ROLE_ADMIN, ROLE_SUPER_ADMIN
+from app.common.models import DEFAULT_OUTLET_ID, Outlet
 from app.auth.models import User, Device, AuditLog
 from app.catalog.models import Category, Menu, MenuVariant, SalesChannel
-from app.inventory.models import Unit, Ingredient, Recipe, RecipeItem, StockBalance
-from app.orders.models import (
-    Table, Order, Payment, STATUS_APPROVED, STATUS_PENDING_APPROVAL,
-    STATUS_AWAITING_PAYMENT, STATUS_EXPIRED
+from app.inventory.models import (
+    Unit, Ingredient, IngredientPackage, Recipe, RecipeItem, StockBalance,
+    StockMovement
 )
+from app.orders.models import (
+    Table, ReceiptTemplate, Order, OrderItem, Payment, PAYMENT_PAID, STATUS_APPROVED, STATUS_PENDING_APPROVAL,
+    STATUS_AWAITING_PAYMENT, STATUS_EXPIRED, SOURCE_QR
+)
+from app.realtime.events import emit_public_order_update
 from app.public.routes import PaymentGatewayError
 
 
@@ -22,6 +28,15 @@ def client():
     with app.test_client() as client:
         with app.app_context():
             db.create_all()
+
+            default_outlet = Outlet(
+                id=DEFAULT_OUTLET_ID,
+                name="Outlet Utama",
+                is_active=True,
+                is_default=True,
+            )
+            db.session.add(default_outlet)
+            db.session.flush()
 
             # Seed test admin & kasir
             admin = User(
@@ -40,7 +55,15 @@ def client():
                 role=ROLE_KASIR,
                 is_active=True
             )
-            db.session.add_all([admin, kasir])
+            super_admin = User(
+                username="superadmin",
+                password_hash=hash_password("superadmin123"),
+                pin_hash=hash_password("999999"),
+                name="Super Admin Test",
+                role=ROLE_SUPER_ADMIN,
+                is_active=True
+            )
+            db.session.add_all([admin, kasir, super_admin])
 
             # Seed category & menu
             cat = Category(name="Coffee", sort_order=1)
@@ -88,6 +111,64 @@ def test_socketio_orders_namespace_requires_active_device_token(client):
     assert not unauthenticated.is_connected("/ws")
     authenticated.emit("join_device", {"device_id": "OTHER_DEVICE"}, namespace="/ws")
     authenticated.disconnect(namespace="/ws")
+
+
+def test_catalog_changes_publish_realtime_updates(client):
+    headers = _login(client, "admin", "admin123")
+    token = headers["Authorization"].removeprefix("Bearer ")
+    staff_socket = socketio.test_client(
+        client.application,
+        namespace="/ws",
+        auth={"token": token}
+    )
+    public_socket = socketio.test_client(client.application, namespace="/public")
+
+    response = client.post(
+        "/api/v1/categories",
+        json={"name": "Realtime Test"},
+        headers=headers
+    )
+
+    assert response.status_code == 201
+    staff_events = staff_socket.get_received("/ws")
+    public_events = public_socket.get_received("/public")
+    assert any(event["name"] == "data_changed" for event in staff_events)
+    assert any(event["name"] == "menu_changed" for event in public_events)
+
+    staff_socket.disconnect(namespace="/ws")
+    public_socket.disconnect(namespace="/public")
+
+
+def test_public_socket_receives_updates_for_watched_qr_order(client):
+    with client.application.app_context():
+        order = Order(
+            order_no="QR-REALTIME-TEST",
+            source=SOURCE_QR,
+            status=STATUS_APPROVED,
+            payment_status="UNPAID",
+            subtotal=10000,
+            total=10000
+        )
+        db.session.add(order)
+        db.session.commit()
+        order_id = order.id
+
+    public_socket = socketio.test_client(client.application, namespace="/public")
+    public_socket.emit(
+        "watch_order",
+        {"order_id": order_id},
+        namespace="/public"
+    )
+    with client.application.app_context():
+        emit_public_order_update(order_id)
+
+    events = public_socket.get_received("/public")
+    assert any(
+        event["name"] == "order_updated"
+        and event["args"][0]["order_id"] == order_id
+        for event in events
+    )
+    public_socket.disconnect(namespace="/public")
 
 
 def test_health_check(client):
@@ -190,6 +271,331 @@ def _login(client, username, password):
     })
     assert response.status_code == 200
     return {"Authorization": f"Bearer {response.get_json()['data']['access_token']}"}
+
+
+def test_stock_reset_returns_added_stock_to_zero(client):
+    headers = _login(client, "admin", "admin123")
+    with client.application.app_context():
+        unit = Unit.query.filter_by(symbol="g").first()
+        if not unit:
+            unit = Unit(name="Gram", symbol="g")
+            db.session.add(unit)
+            db.session.flush()
+        ingredient = Ingredient(name="Reset Test Coffee", unit_id=unit.id)
+        db.session.add(ingredient)
+        db.session.flush()
+        ingredient_id = ingredient.id
+        db.session.add(StockBalance(
+            ingredient_id=ingredient_id,
+            current_stock=0,
+        ))
+        db.session.commit()
+
+    added = client.post(
+        "/api/v1/stock/add",
+        headers=headers,
+        json={
+            "ingredient_id": ingredient_id,
+            "package_name": "Test 1kg",
+            "package_size": 1000,
+            "package_price": 50000,
+            "unit_symbol": "g",
+            "idempotency_key": "stock-reset-add-test",
+        },
+    )
+    assert added.status_code == 201
+    with client.application.app_context():
+        assert StockBalance.query.filter_by(
+            ingredient_id=ingredient_id
+        ).one().current_stock == 1000
+
+    reset = client.post(
+        "/api/v1/stock/reset",
+        headers=headers,
+        json={
+            "admin_pin": "123456",
+            "idempotency_key": "stock-reset-test",
+        },
+    )
+    assert reset.status_code == 200
+    with client.application.app_context():
+        assert StockBalance.query.filter_by(
+            ingredient_id=ingredient_id
+        ).one().current_stock == 0
+
+
+def test_stock_add_uses_saved_unit_price_with_only_ingredient_and_size(client):
+    headers = _login(client, "admin", "admin123")
+    unit = client.post(
+        "/api/v1/units",
+        headers=headers,
+        json={"name": "Gram", "symbol": "g"}
+    ).get_json()["data"]
+    ingredient = client.post(
+        "/api/v1/ingredients",
+        headers=headers,
+        json={
+            "name": "Kopi Kemasan",
+            "unit_id": unit["id"],
+            "last_purchase_price": 12
+        }
+    ).get_json()["data"]
+
+    added = client.post(
+        "/api/v1/stock/add",
+        headers=headers,
+        json={
+            "ingredient_id": ingredient["id"],
+            "package_size": 250,
+            "idempotency_key": "stock-add-saved-price",
+        },
+    )
+    assert added.status_code == 201
+
+    with client.application.app_context():
+        package = IngredientPackage.query.filter_by(
+            ingredient_id=ingredient["id"]
+        ).one()
+        assert package.package_name == "Isi 250 g"
+        assert package.package_size == 250
+        assert package.package_price == 3000
+        assert package.unit_price == 12
+        assert StockBalance.query.filter_by(
+            ingredient_id=ingredient["id"]
+        ).one().current_stock == 250
+
+
+def test_superadmin_manages_roles_and_accounts(client):
+    super_headers = _login(client, "superadmin", "superadmin123")
+    cashier_headers = _login(client, "kasir", "kasir123")
+
+    role = client.post(
+        "/api/v1/roles",
+        headers=super_headers,
+        json={"name": "BARISTA"},
+    )
+    assert role.status_code == 201
+
+    created = client.post(
+        "/api/v1/users",
+        headers=super_headers,
+        json={
+            "name": "Barista Test",
+            "username": "barista",
+            "password": "barista123",
+            "pin": "111111",
+            "role": "BARISTA",
+        },
+    )
+    assert created.status_code == 201
+
+    denied = client.post(
+        "/api/v1/users",
+        headers=cashier_headers,
+        json={
+            "name": "Tidak Diizinkan",
+            "username": "tidak-diizinkan",
+            "password": "password123",
+            "pin": "222222",
+            "role": "kasir",
+        },
+    )
+    assert denied.status_code == 403
+
+
+def test_superadmin_accounts_remain_visible_after_outlet_changes(client):
+    headers = _login(client, "superadmin", "superadmin123")
+    outlet_response = client.post(
+        "/api/v1/outlets",
+        headers=headers,
+        json={"name": "Outlet Cabang"},
+    )
+    assert outlet_response.status_code == 201
+    outlet_id = outlet_response.get_json()["data"]["id"]
+
+    created = client.post(
+        "/api/v1/users",
+        headers=headers,
+        json={
+            "name": "Kasir Cabang",
+            "username": "kasir-cabang",
+            "password": "kasir123",
+            "role": ROLE_KASIR,
+            "outlet_id": outlet_id,
+        },
+    )
+    assert created.status_code == 201
+    user_id = created.get_json()["data"]["id"]
+
+    selected_outlet_headers = {
+        **headers,
+        "X-Outlet-ID": outlet_id,
+    }
+    users = client.get("/api/v1/users", headers=selected_outlet_headers)
+    assert users.status_code == 200
+    assert any(user["id"] == user_id for user in users.get_json()["data"])
+
+    updated = client.patch(
+        f"/api/v1/users/{user_id}",
+        headers=selected_outlet_headers,
+        json={"outlet_id": DEFAULT_OUTLET_ID},
+    )
+    assert updated.status_code == 200
+    assert updated.get_json()["data"]["outlet_id"] == DEFAULT_OUTLET_ID
+
+    visible_after_move = client.get(
+        "/api/v1/users",
+        headers=selected_outlet_headers,
+    )
+    assert any(
+        user["id"] == user_id
+        and user["outlet_id"] == DEFAULT_OUTLET_ID
+        for user in visible_after_move.get_json()["data"]
+    )
+
+
+def test_v3_cash_summary_and_expense_type(client):
+    admin_headers = _login(client, "admin", "admin123")
+    cashier_headers = _login(client, "kasir", "kasir123")
+
+    expense = client.post(
+        "/api/v1/v3/expenses",
+        headers=admin_headers,
+        json={
+            "idempotency_key": "v3-expense-test-001",
+            "expense_type": "UMUM",
+            "fund": "CASH",
+            "name": "Listrik",
+            "amount": 50000,
+            "notes": "Biaya bulanan",
+        },
+    )
+    assert expense.status_code == 201
+
+    summary_admin = client.get(
+        "/api/v1/v3/summary-cash",
+        headers=admin_headers,
+    )
+    summary_cashier = client.get(
+        "/api/v1/v3/summary-cash",
+        headers=cashier_headers,
+    )
+    assert summary_admin.status_code == 200
+    assert summary_cashier.status_code == 200
+
+
+def test_v3_reports_use_device_local_day_bounds(client):
+    headers = _login(client, "admin", "admin123")
+    with client.application.app_context():
+        menu = Menu.query.filter_by(name="Espresso").one()
+        order = Order(
+            order_no="LOCAL-DATE-001",
+            customer_name="Pelanggan Uji",
+            status=STATUS_APPROVED,
+            payment_status=PAYMENT_PAID,
+            subtotal=10000,
+            total=10000,
+            created_at=datetime(2026, 11, 30, 20, 0),
+        )
+        db.session.add(order)
+        db.session.flush()
+        db.session.add_all([
+            OrderItem(
+                order_id=order.id,
+                menu_id=menu.id,
+                item_name=menu.name,
+                temperature_type="HOT",
+                quantity=1,
+                unit_price=10000,
+                subtotal=10000,
+                hpp_at_transaction=2500,
+            ),
+            Payment(
+                order_id=order.id,
+                payment_method="TUNAI",
+                amount=10000,
+                status=PAYMENT_PAID,
+            ),
+        ])
+        db.session.commit()
+
+    local_day_query = {
+        "start_date": "2026-12-01",
+        "end_date": "2026-12-01",
+        "start_datetime": "2026-11-30T17:00:00Z",
+        "end_datetime": "2026-12-01T17:00:00Z",
+    }
+    sales_items = client.get(
+        "/api/v1/reports/v3/sales-items",
+        headers=headers,
+        query_string=local_day_query,
+    )
+    sales_summary = client.get(
+        "/api/v1/reports/v3/sales-summary",
+        headers=headers,
+        query_string=local_day_query,
+    )
+    cash_summary = client.get(
+        "/api/v1/v3/summary-cash",
+        headers=headers,
+        query_string=local_day_query,
+    )
+
+    assert sales_items.status_code == 200
+    sales_items_data = sales_items.get_json()["data"]
+    assert sales_items_data["hot"] == 10000
+    assert sales_items_data["cash"] == 10000
+    assert sales_items_data["qris"] == 0
+    assert sales_items_data["items"][0]["waktu"].endswith("+00:00")
+    assert sales_summary.status_code == 200
+    sales_summary_data = sales_summary.get_json()["data"]
+    assert sales_summary_data["total_sales"] == 10000
+    assert sales_summary_data["average_transaction"] == 10000
+    assert sales_summary_data["average_per_day"] == 10000
+    assert sales_summary_data["hot"]["total"] == 10000
+    assert sales_summary_data["top_menus"][0]["quantity"] == 1
+    assert sales_summary_data["top_customers"][0]["total"] == 10000
+    assert cash_summary.status_code == 200
+    assert cash_summary.get_json()["data"]["cash"]["total"] == 10000
+
+
+def test_v3_expense_update_saves_all_v3_fields(client):
+    admin_headers = _login(client, "admin", "admin123")
+    created = client.post(
+        "/api/v1/v3/expenses",
+        headers=admin_headers,
+        json={
+            "idempotency_key": "v3-expense-update-001",
+            "expense_type": "UMUM",
+            "fund": "CASH",
+            "name": "Listrik",
+            "amount": 50000,
+            "notes": "Awal",
+        },
+    )
+    assert created.status_code == 201
+    expense_id = created.get_json()["data"]["id"]
+
+    updated = client.patch(
+        f"/api/v1/v3/expenses/{expense_id}",
+        headers=admin_headers,
+        json={
+            "name": "Belanja bahan",
+            "expense_type": "BAHAN_BAKU",
+            "fund": "QRIS",
+            "amount": 75000,
+            "notes": "Diperbarui",
+        },
+    )
+
+    assert updated.status_code == 200
+    listed = client.get("/api/v1/v3/expenses", headers=admin_headers)
+    expense = listed.get_json()["data"]["items"][0]
+    assert expense["name"] == "Belanja bahan"
+    assert expense["expense_type"] == "BAHAN_BAKU"
+    assert expense["fund"] == "QRIS"
+    assert expense["amount"] == 75000
+    assert expense["notes"] == "Diperbarui"
 
 
 def test_expense_categories_are_role_protected_and_usable(client):
@@ -319,6 +725,7 @@ def test_shift_cash_reconciliation_and_write_retries_are_idempotent(client):
         json={
             "idempotency_key": "shift-cash-sale-001",
             "order_type": "TAKE_AWAY",
+            "customer_name": "Pelanggan Uji",
             "shift_id": shift_id,
             "items": [{
                 "menu_id": menu_id,
@@ -390,6 +797,264 @@ def test_units_can_be_managed_and_referenced_by_ingredients(client):
     assert invalid_unit.status_code == 404
 
 
+def test_ingredients_and_recipes_can_be_edited_and_deleted(client):
+    admin_headers = _login(client, "admin", "admin123")
+    unit = client.post(
+        "/api/v1/units",
+        headers=admin_headers,
+        json={"name": "Gram", "symbol": "g"}
+    ).get_json()["data"]
+    ingredient = client.post(
+        "/api/v1/ingredients",
+        headers=admin_headers,
+        json={"name": "Kopi Edit", "unit_id": unit["id"]}
+    ).get_json()["data"]
+    ingredient_id = ingredient["id"]
+
+    updated = client.patch(
+        f"/api/v1/ingredients/{ingredient_id}",
+        headers=admin_headers,
+        json={
+            "name": "Kopi Baru",
+            "min_stock": 5,
+            "last_purchase_price": 250
+        }
+    )
+    assert updated.status_code == 200
+    with client.application.app_context():
+        edited_ingredient = db.session.get(Ingredient, ingredient_id)
+        assert edited_ingredient.min_stock == 5
+        assert edited_ingredient.last_purchase_price == 250
+
+    package = client.post(
+        "/api/v1/ingredient-packages",
+        headers=admin_headers,
+        json={
+            "ingredient_id": ingredient_id,
+            "package_name": "Paket 1 kg",
+            "package_size": 1000,
+            "unit_symbol": "g",
+            "package_price": 50000
+        }
+    )
+    assert package.status_code == 201
+
+    with client.application.app_context():
+        menu = Menu.query.filter_by(name="Espresso").one()
+        menu_id = menu.id
+    recipe = client.post(
+        "/api/v1/recipes",
+        headers=admin_headers,
+        json={
+            "menu_id": menu_id,
+            "items": [{"ingredient_id": ingredient_id, "quantity": 15}]
+        }
+    )
+    recipe_id = recipe.get_json()["data"]["id"]
+    blocked_delete = client.delete(
+        f"/api/v1/ingredients/{ingredient_id}",
+        headers=admin_headers
+    )
+    assert blocked_delete.status_code == 409
+
+    deleted_recipe = client.delete(
+        f"/api/v1/recipes/{recipe_id}",
+        headers=admin_headers
+    )
+    assert deleted_recipe.status_code == 200
+    assert client.get(
+        "/api/v1/recipes",
+        headers=admin_headers
+    ).get_json()["data"] == []
+
+    deleted_ingredient = client.delete(
+        f"/api/v1/ingredients/{ingredient_id}",
+        headers=admin_headers
+    )
+    assert deleted_ingredient.status_code == 200
+    assert client.get(
+        "/api/v1/ingredients",
+        headers=admin_headers
+    ).get_json()["data"] == []
+    assert client.get(
+        "/api/v1/ingredient-packages",
+        headers=admin_headers
+    ).get_json()["data"] == []
+    with client.application.app_context():
+        assert IngredientPackage.query.filter_by(
+            id=package.get_json()["data"]["id"]
+        ).one().deleted_at is not None
+
+
+def test_menu_list_calculates_hpp_from_current_recipe_cost(client):
+    admin_headers = _login(client, "admin", "admin123")
+    unit = client.post(
+        "/api/v1/units",
+        headers=admin_headers,
+        json={"name": "Gram", "symbol": "g"}
+    ).get_json()["data"]
+    ingredient = client.post(
+        "/api/v1/ingredients",
+        headers=admin_headers,
+        json={
+            "name": "Kopi HPP",
+            "unit_id": unit["id"],
+            "last_purchase_price": 250
+        }
+    ).get_json()["data"]
+    with client.application.app_context():
+        menu_id = Menu.query.filter_by(name="Espresso").one().id
+
+    recipe = client.post(
+        "/api/v1/recipes",
+        headers=admin_headers,
+        json={
+            "menu_id": menu_id,
+            "temperature_type": "UMUM",
+            "items": [{"ingredient_id": ingredient["id"], "quantity": 2}]
+        }
+    )
+    assert recipe.status_code == 200
+
+    menus = client.get("/api/v1/menus", headers=admin_headers)
+    menu = next(
+        item for item in menus.get_json()["data"]
+        if item["id"] == menu_id
+    )
+    assert menu["hpp_hot"] == 500
+    assert menu["hpp_iced"] == 500
+
+
+def test_cashier_recipe_guide_shows_active_ingredients_without_cost(client):
+    admin_headers = _login(client, "admin", "admin123")
+    cashier_headers = _login(client, "kasir", "kasir123")
+    unit = client.post(
+        "/api/v1/units",
+        headers=admin_headers,
+        json={"name": "Gram", "symbol": "g"}
+    ).get_json()["data"]
+    ingredient = client.post(
+        "/api/v1/ingredients",
+        headers=admin_headers,
+        json={"name": "Kopi Resep", "unit_id": unit["id"]}
+    ).get_json()["data"]
+    with client.application.app_context():
+        menu_id = Menu.query.filter_by(name="Espresso").one().id
+
+    recipe = client.post(
+        "/api/v1/recipes",
+        headers=admin_headers,
+        json={
+            "menu_id": menu_id,
+            "items": [{"ingredient_id": ingredient["id"], "quantity": 18}]
+        }
+    )
+    assert recipe.status_code == 200
+
+    guide_response = client.get(
+        "/api/v1/recipes/guide",
+        headers=cashier_headers
+    )
+    assert guide_response.status_code == 200
+    guide = guide_response.get_json()["data"][0]
+    assert guide["items"] == [{
+        "ingredient_id": ingredient["id"],
+        "ingredient_name": "Kopi Resep",
+        "quantity": 18.0,
+        "unit_symbol": "g"
+    }]
+    assert "cogs" not in guide
+
+    with client.application.app_context():
+        deleted_ingredient = db.session.get(Ingredient, ingredient["id"])
+        deleted_ingredient.soft_delete()
+        db.session.commit()
+    refreshed_guide = client.get(
+        "/api/v1/recipes/guide",
+        headers=cashier_headers
+    ).get_json()["data"]
+    assert refreshed_guide[0]["items"] == []
+
+
+def test_stock_row_delete_hides_only_selected_balance_and_can_be_reactivated(client):
+    admin_headers = _login(client, "admin", "admin123")
+    unit = client.post(
+        "/api/v1/units",
+        headers=admin_headers,
+        json={"name": "Gram", "symbol": "g"}
+    ).get_json()["data"]
+    ingredient_ids = []
+    for name in ("Kopi Stok", "Gula Stok"):
+        ingredient = client.post(
+            "/api/v1/ingredients",
+            headers=admin_headers,
+            json={"name": name, "unit_id": unit["id"]}
+        ).get_json()["data"]
+        ingredient_ids.append(ingredient["id"])
+
+    for ingredient_id, quantity, key in (
+        (ingredient_ids[0], 10, "stock-delete-seed-1"),
+        (ingredient_ids[1], 8, "stock-delete-seed-2"),
+    ):
+        added = client.post(
+            "/api/v1/stock/movements",
+            headers=admin_headers,
+            json={
+                "ingredient_id": ingredient_id,
+                "type": "ADJUSTMENT",
+                "quantity": quantity,
+                "idempotency_key": key
+            }
+        )
+        assert added.status_code == 200
+
+    deleted = client.delete(
+        f"/api/v1/inventory/stock-balances/{ingredient_ids[0]}",
+        headers=admin_headers
+    )
+    assert deleted.status_code == 200
+    stock_rows = client.get(
+        "/api/v1/inventory/stock-balances",
+        headers=admin_headers
+    ).get_json()["data"]
+    assert [row["ingredient_id"] for row in stock_rows] == [ingredient_ids[1]]
+
+    with client.application.app_context():
+        archived_balance = StockBalance.query.filter_by(
+            ingredient_id=ingredient_ids[0]
+        ).one()
+        assert archived_balance.current_stock == 0
+        assert archived_balance.deleted_at is not None
+        assert db.session.get(Ingredient, ingredient_ids[0]).deleted_at is None
+        deletion_movement = StockMovement.query.filter_by(
+            ingredient_id=ingredient_ids[0],
+            reference_type="STOCK_ROW_DELETE"
+        ).one()
+        assert deletion_movement.quantity == -10
+
+    reactivated = client.post(
+        "/api/v1/stock/movements",
+        headers=admin_headers,
+        json={
+            "ingredient_id": ingredient_ids[0],
+            "type": "ADJUSTMENT",
+            "quantity": 3,
+            "idempotency_key": "stock-delete-reactivate"
+        }
+    )
+    assert reactivated.status_code == 200
+    stock_rows = client.get(
+        "/api/v1/inventory/stock-balances",
+        headers=admin_headers
+    ).get_json()["data"]
+    assert {row["ingredient_id"] for row in stock_rows} == set(ingredient_ids)
+    restored_row = next(
+        row for row in stock_rows
+        if row["ingredient_id"] == ingredient_ids[0]
+    )
+    assert restored_row["current_stock"] == 3.0
+
+
 def test_auth_login_and_verify_pin(client):
     # Login kasir
     res = client.post("/api/v1/auth/login", json={
@@ -427,7 +1092,7 @@ def test_login_accepts_pin_and_requires_device_id(client):
     assert pin_login.get_json()["data"]["access_token"]
 
 
-def test_login_enforces_active_device_limit(client):
+def test_login_allows_multiple_active_devices(client):
     client.application.config["MAX_ACTIVE_DEVICES_PER_USER"] = 1
     first_device = client.post("/api/v1/auth/login", json={
         "username": "kasir",
@@ -441,7 +1106,7 @@ def test_login_enforces_active_device_limit(client):
     })
 
     assert first_device.status_code == 200
-    assert second_device.status_code == 403
+    assert second_device.status_code == 200
 
 
 def test_inventory_ledger_purchase_sale_void_and_insufficient_stock(client):
@@ -507,6 +1172,7 @@ def test_inventory_ledger_purchase_sale_void_and_insufficient_stock(client):
         json={
             "idempotency_key": "inventory-insufficient-order-001",
             "order_type": "TAKE_AWAY",
+            "customer_name": "Pelanggan Uji",
             "items": [{
                 "menu_id": menu_id,
                 "item_name": "Espresso",
@@ -523,6 +1189,7 @@ def test_inventory_ledger_purchase_sale_void_and_insufficient_stock(client):
         json={
             "idempotency_key": "inventory-sale-order-001",
             "order_type": "TAKE_AWAY",
+            "customer_name": "Pelanggan Uji",
             "items": [{
                 "menu_id": menu_id,
                 "item_name": "Espresso",
@@ -603,6 +1270,121 @@ def test_get_pos_catalog(client):
     assert "categories" in data
     assert len(data["categories"]) > 0
     assert data["categories"][0]["name"] == "Coffee"
+
+
+def test_deleted_menu_code_can_be_reused(client):
+    admin_headers = _login(client, "admin", "admin123")
+    with client.application.app_context():
+        category = Category.query.filter_by(name="Coffee").one()
+        retired_menu = Menu(
+            category_id=category.id,
+            menu_code="M0001",
+            name="Menu Lama",
+            base_price=1000,
+            is_active=False,
+            is_available=False
+        )
+        db.session.add(retired_menu)
+        db.session.flush()
+        retired_menu.soft_delete()
+        db.session.commit()
+        category_id = category.id
+        retired_menu_id = retired_menu.id
+
+    created = client.post(
+        "/api/v1/menus",
+        headers=admin_headers,
+        json={"name": "Menu Baru", "category_id": category_id}
+    )
+    assert created.status_code == 201
+    created_menu = created.get_json()["data"]
+    assert created_menu["menu_code"] == "M0001"
+    with client.application.app_context():
+        archived_menu = db.session.get(Menu, retired_menu_id)
+        assert archived_menu.menu_code is None
+
+    deleted = client.delete(
+        f"/api/v1/menus/{created_menu['id']}",
+        headers=admin_headers
+    )
+    assert deleted.status_code == 200
+    with client.application.app_context():
+        deleted_menu = db.session.get(Menu, created_menu["id"])
+        assert deleted_menu.menu_code is None
+
+    reused = client.post(
+        "/api/v1/menus",
+        headers=admin_headers,
+        json={
+            "menu_code": "M0001",
+            "name": "Menu Pengganti",
+            "category_id": category_id
+        }
+    )
+    assert reused.status_code == 201
+
+    duplicate = client.post(
+        "/api/v1/menus",
+        headers=admin_headers,
+        json={
+            "menu_code": "M0001",
+            "name": "Menu Duplikat",
+            "category_id": category_id
+        }
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.get_json()["message"] == "Id Menu sudah digunakan"
+
+
+def test_auto_price_rounds_up_to_the_next_configured_step(client):
+    admin_headers = _login(client, "admin", "admin123")
+    unit = client.post(
+        "/api/v1/units",
+        headers=admin_headers,
+        json={"name": "Gram", "symbol": "g"}
+    ).get_json()["data"]
+    ingredient = client.post(
+        "/api/v1/ingredients",
+        headers=admin_headers,
+        json={
+            "name": "Bahan Pembulatan",
+            "unit_id": unit["id"],
+            "last_purchase_price": 1010
+        }
+    ).get_json()["data"]
+    with client.application.app_context():
+        menu_id = Menu.query.filter_by(name="Espresso").one().id
+
+    recipe = client.post(
+        "/api/v1/recipes",
+        headers=admin_headers,
+        json={
+            "menu_id": menu_id,
+            "items": [{"ingredient_id": ingredient["id"], "quantity": 1}]
+        }
+    )
+    assert recipe.status_code == 200
+
+    setting = client.put(
+        "/api/v1/pricing-setting",
+        headers=admin_headers,
+        json={
+            "auto_price_enabled": True,
+            "markup_percent": 0,
+            "rounding": "100"
+        }
+    )
+    assert setting.status_code == 200
+    assert setting.get_json()["data"]["preview"][0]["price"] == 1100
+
+    menu = next(
+        item for item in client.get(
+            "/api/v1/menus",
+            headers=admin_headers
+        ).get_json()["data"]
+        if item["id"] == menu_id
+    )
+    assert menu["base_price"] == 1100
 
 
 def test_catalog_admin_can_manage_variants_modifiers_and_channel_prices(client):
@@ -880,6 +1662,7 @@ def test_pos_order_retry_with_same_idempotency_key_does_not_duplicate(client):
     payload = {
         "idempotency_key": "offline-order-retry-001",
         "order_type": "TAKE_AWAY",
+        "customer_name": "Pelanggan Uji",
         "is_paid": True,
         "items": [{
             "menu_id": menu_id,
@@ -896,6 +1679,360 @@ def test_pos_order_retry_with_same_idempotency_key_does_not_duplicate(client):
     assert first.status_code == 201
     assert retry.status_code == 200
     assert retry.get_json()["data"]["id"] == first.get_json()["data"]["id"]
+
+
+def test_pos_order_saves_manual_table_number(client):
+    headers = _login(client, "kasir", "kasir123")
+    menu_id = client.get(
+        "/api/v1/public/qr/test-token-meja-1/menu"
+    ).get_json()["data"]["categories"][0]["menus"][0]["id"]
+    response = client.post(
+        "/api/v1/orders",
+        headers=headers,
+        json={
+            "idempotency_key": "pos-manual-table-001",
+            "order_type": "DINE_IN",
+            "customer_name": "Pelanggan Uji",
+            "table_number": "A-01",
+            "items": [{
+                "menu_id": menu_id,
+                "item_name": "Espresso",
+                "quantity": 1,
+                "unit_price": 10000,
+            }],
+            "payment": {"payment_method": "TUNAI", "amount": 10000},
+        },
+    )
+
+    assert response.status_code == 201
+    order_id = response.get_json()["data"]["id"]
+    assert response.get_json()["data"]["table_number"] == "A-01"
+    with client.application.app_context():
+        assert db.session.get(Order, order_id).table_number == "A-01"
+
+
+def test_pos_order_records_recipe_hpp_in_cash_summary(client):
+    headers = _login(client, "kasir", "kasir123")
+    with client.application.app_context():
+        menu = Menu.query.one()
+        unit = Unit(name="Gram", symbol="g")
+        db.session.add(unit)
+        db.session.flush()
+        ingredient = Ingredient(
+            name="HPP Test Coffee",
+            unit_id=unit.id,
+            last_purchase_price=1200,
+        )
+        db.session.add(ingredient)
+        db.session.flush()
+        recipe = Recipe(menu_id=menu.id)
+        db.session.add(recipe)
+        db.session.flush()
+        db.session.add_all([
+            RecipeItem(
+                recipe_id=recipe.id,
+                ingredient_id=ingredient.id,
+                quantity=2,
+            ),
+            StockBalance(ingredient_id=ingredient.id, current_stock=20),
+        ])
+        db.session.commit()
+        menu_id = menu.id
+
+    created = client.post(
+        "/api/v1/orders",
+        headers=headers,
+        json={
+            "idempotency_key": "pos-hpp-snapshot-001",
+            "order_type": "TAKE_AWAY",
+            "customer_name": "Pelanggan HPP",
+            "items": [{
+                "menu_id": menu_id,
+                "item_name": "Espresso",
+                "quantity": 2,
+                "unit_price": 10000,
+                "temperature_type": "HOT",
+            }],
+            "payment": {"payment_method": "TUNAI", "amount": 20000},
+        },
+    )
+
+    assert created.status_code == 201
+    order_id = created.get_json()["data"]["id"]
+    with client.application.app_context():
+        order = db.session.get(Order, order_id)
+        assert order.items[0].hpp_at_transaction == 2400
+
+    admin_headers = _login(client, "admin", "admin123")
+    for key, expense_type, amount in [
+        ("pos-hpp-general-expense-001", "UMUM", 1000),
+        ("pos-hpp-stock-expense-001", "BAHAN_BAKU", 5000),
+    ]:
+        expense = client.post(
+            "/api/v1/v3/expenses",
+            headers=admin_headers,
+            json={
+                "idempotency_key": key,
+                "expense_type": expense_type,
+                "fund": "CASH",
+                "name": f"Test {expense_type}",
+                "amount": amount,
+            },
+        )
+        assert expense.status_code == 201
+
+    summary = client.get("/api/v1/v3/summary-cash", headers=headers)
+    assert summary.status_code == 200
+    assert summary.get_json()["data"]["total_hpp"] == 4800
+    assert summary.get_json()["data"]["gross_profit"] == 15200
+    assert summary.get_json()["data"]["total_expenses"] == 6000
+    assert summary.get_json()["data"]["net_profit"] == 14200
+    assert summary.get_json()["data"]["effective_hpp"] == 4800
+
+
+def test_pos_order_requires_idempotency_and_supports_order_queries(client):
+    headers = _login(client, "kasir", "kasir123")
+    menu_id = client.get(
+        "/api/v1/public/qr/test-token-meja-1/menu"
+    ).get_json()["data"]["categories"][0]["menus"][0]["id"]
+    payload = {
+        "order_type": "TAKE_AWAY",
+        "customer_name": "Pelanggan Uji",
+        "items": [{
+            "menu_id": menu_id,
+            "item_name": "Espresso",
+            "quantity": 1,
+            "unit_price": 10000,
+        }]
+    }
+
+    missing_key = client.post("/api/v1/orders", headers=headers, json=payload)
+    assert missing_key.status_code == 400
+
+    payload["idempotency_key"] = "pos-query-order-001"
+    created = client.post("/api/v1/orders", headers=headers, json=payload)
+    assert created.status_code == 201
+    order_id = created.get_json()["data"]["id"]
+
+    detail = client.get(f"/api/v1/orders/{order_id}", headers=headers)
+    filtered = client.get(
+        "/api/v1/orders?status=APPROVED&limit=10",
+        headers=headers
+    )
+    assert detail.status_code == 200
+    assert detail.get_json()["data"]["items"][0]["item_name"] == "Espresso"
+    assert filtered.status_code == 200
+    assert any(order["id"] == order_id for order in filtered.get_json()["data"])
+
+
+def test_qris_static_payment_is_idempotent_and_audited(client):
+    headers = _login(client, "kasir", "kasir123")
+    menu_id = client.get(
+        "/api/v1/public/qr/test-token-meja-1/menu"
+    ).get_json()["data"]["categories"][0]["menus"][0]["id"]
+    order = client.post(
+        "/api/v1/orders",
+        headers=headers,
+        json={
+            "idempotency_key": "qris-audit-order-001",
+            "order_type": "TAKE_AWAY",
+            "customer_name": "Pelanggan Uji",
+            "items": [{
+                "menu_id": menu_id,
+                "item_name": "Espresso",
+                "quantity": 1,
+                "unit_price": 10000,
+            }]
+        }
+    )
+    order_id = order.get_json()["data"]["id"]
+
+    missing_key = client.post(
+        f"/api/v1/orders/{order_id}/payments",
+        headers=headers,
+        json={"payment_method": "QRIS_STATIC", "amount": 10000}
+    )
+    assert missing_key.status_code == 400
+
+    payment_payload = {
+        "idempotency_key": "qris-audit-payment-001",
+        "payment_method": "QRIS_STATIC",
+        "amount": 10000,
+    }
+    first = client.post(
+        f"/api/v1/orders/{order_id}/payments",
+        headers=headers,
+        json=payment_payload
+    )
+    retry = client.post(
+        f"/api/v1/orders/{order_id}/payments",
+        headers=headers,
+        json=payment_payload
+    )
+
+    assert first.status_code == 200
+    assert retry.status_code == 200
+    assert retry.get_json()["data"]["id"] == first.get_json()["data"]["id"]
+    with client.application.app_context():
+        assert Payment.query.filter_by(order_id=order_id).count() == 1
+        assert AuditLog.query.filter_by(
+            entity_id=order_id,
+            action="QRIS_STATIC_PAYMENT"
+        ).count() == 1
+
+
+def test_large_order_discount_requires_admin_approval_token(client):
+    headers = _login(client, "kasir", "kasir123")
+    menu_id = client.get(
+        "/api/v1/public/qr/test-token-meja-1/menu"
+    ).get_json()["data"]["categories"][0]["menus"][0]["id"]
+    payload = {
+        "idempotency_key": "discount-approval-order-001",
+        "order_type": "TAKE_AWAY",
+        "customer_name": "Pelanggan Uji",
+        "discount": 1500,
+        "items": [{
+            "menu_id": menu_id,
+            "item_name": "Espresso",
+            "quantity": 1,
+            "unit_price": 10000,
+        }]
+    }
+
+    rejected = client.post("/api/v1/orders", headers=headers, json=payload)
+    assert rejected.status_code == 403
+
+    verification = client.post(
+        "/api/v1/auth/verify-pin",
+        headers=headers,
+        json={"pin": "123456", "role": "admin"}
+    )
+    assert verification.status_code == 200
+    payload["discount_approval_token"] = (
+        verification.get_json()["data"]["approval_token"]
+    )
+    approved = client.post("/api/v1/orders", headers=headers, json=payload)
+
+    assert approved.status_code == 201
+    assert approved.get_json()["data"]["total"] == 8500.0
+    with client.application.app_context():
+        assert AuditLog.query.filter_by(
+            entity_id=approved.get_json()["data"]["id"],
+            action="ORDER_DISCOUNT_APPROVED"
+        ).count() == 1
+
+
+def test_delivery_order_uses_channel_price_and_reports_net_commission(client):
+    admin_headers = _login(client, "admin", "admin123")
+    cashier_headers = _login(client, "kasir", "kasir123")
+    menu_id = client.get(
+        "/api/v1/public/qr/test-token-meja-1/menu"
+    ).get_json()["data"]["categories"][0]["menus"][0]["id"]
+    channel = client.post(
+        "/api/v1/channels",
+        headers=admin_headers,
+        json={
+            "name": "Delivery Partner",
+            "code": "DELIVERY_TEST",
+            "commission_percent": 20
+        }
+    ).get_json()["data"]
+    price = client.post(
+        f"/api/v1/channels/{channel['id']}/menu-prices",
+        headers=admin_headers,
+        json={"menu_id": menu_id, "price": 15000}
+    )
+    assert price.status_code == 201
+
+    payload = {
+        "idempotency_key": "platform-order-001",
+        "order_type": "DELIVERY",
+        "customer_name": "Pelanggan Uji",
+        "channel_id": channel["id"],
+        "external_order_id": "PARTNER-ORDER-001",
+        "items": [{
+            "menu_id": menu_id,
+            "item_name": "Client Name",
+            "quantity": 1,
+            "unit_price": 1
+        }]
+    }
+    created = client.post("/api/v1/orders", headers=cashier_headers, json=payload)
+    assert created.status_code == 201
+    order_id = created.get_json()["data"]["id"]
+    assert created.get_json()["data"]["total"] == 15000.0
+
+    retry = client.post(
+        "/api/v1/orders",
+        headers=cashier_headers,
+        json=dict(payload, idempotency_key="platform-order-002")
+    )
+    assert retry.status_code == 200
+    assert retry.get_json()["data"]["id"] == order_id
+
+    with client.application.app_context():
+        order = db.session.get(Order, order_id)
+        cashier_id = User.query.filter_by(username="kasir").one().id
+        assert order.platform_commission == 3000
+        assert order.payments[0].payment_method == "PLATFORM"
+
+    report = client.get(
+        "/api/v1/reports/sales"
+        f"?order_type=DELIVERY&channel_id={channel['id']}"
+        f"&payment_method=PLATFORM&cashier_id={cashier_id}",
+        headers=cashier_headers
+    )
+    summary = report.get_json()["data"]["summary"]
+    assert report.status_code == 200
+    assert summary["order_count"] == 1
+    assert summary["total_platform_commission"] == 3000.0
+    assert summary["total_net"] == 12000.0
+
+    charts = client.get("/api/v1/reports/charts", headers=cashier_headers)
+    assert charts.status_code == 200
+    assert charts.get_json()["data"]["sales_by_day"]
+    assert charts.get_json()["data"]["sales_by_hour"]
+    assert charts.get_json()["data"]["sales_by_channel"]
+    invalid_date = client.get(
+        "/api/v1/reports/sales?start_date=not-a-date",
+        headers=cashier_headers
+    )
+    assert invalid_date.status_code == 400
+
+
+def test_profit_report_is_restricted_to_admin_roles(client):
+    cashier_headers = _login(client, "kasir", "kasir123")
+    admin_headers = _login(client, "admin", "admin123")
+
+    forbidden = client.get("/api/v1/reports/profit", headers=cashier_headers)
+    allowed = client.get("/api/v1/reports/profit", headers=admin_headers)
+
+    assert forbidden.status_code == 403
+    assert allowed.status_code == 200
+
+
+def test_qr_menu_creation_uses_an_internal_number_only(client):
+    admin_headers = _login(client, "admin", "admin123")
+    response = client.post(
+        "/api/v1/tables",
+        headers=admin_headers,
+        json={"name": "QR Menu Cabang"},
+    )
+
+    assert response.status_code == 201
+    data = response.get_json()["data"]
+    assert "table_number" not in data
+    with client.application.app_context():
+        table = db.session.get(Table, data["id"])
+        assert table.table_number.startswith("QR")
+
+    listing = client.get("/api/v1/tables", headers=admin_headers)
+    assert listing.status_code == 200
+    assert all("table_number" not in item for item in listing.get_json()["data"])
+
+    menu = client.get(f"/api/v1/public/qr/{data['qr_token']}/menu")
+    assert menu.status_code == 200
+    assert "table_number" not in menu.get_json()["data"]
 
 
 def test_pos_order_requires_idempotency_and_supports_order_queries(client):
@@ -1149,15 +2286,133 @@ def test_qr_menu_and_order_creation(client):
     pending_list = res_pending.get_json()["data"]
     assert any(o["id"] == order_id for o in pending_list)
 
-    # 4. Cashier approves order
+    pending_order = next(
+        order for order in pending_list if order["id"] == order_id
+    )
+    payment = client.post(
+        f"/api/v1/orders/{order_id}/payments",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "idempotency_key": "qr-cashier-payment-test",
+            "payment_method": "TUNAI",
+            "amount": pending_order["total"],
+        },
+    )
+    assert payment.status_code == 200
+
+    # 4. Cashier approves the paid order
     res_approve = client.post(f"/api/v1/orders/{order_id}/approve", headers={"Authorization": f"Bearer {token}"})
-    assert res_approve.status_code == 200
+    assert res_approve.status_code == 200, res_approve.get_json()
     assert res_approve.get_json()["data"]["status"] == STATUS_APPROVED
+
+
+def test_qr_order_rejects_online_payment_method(client):
+    menu = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
+    menu_id = menu["categories"][0]["menus"][0]["id"]
+    with client.application.app_context():
+        initial_count = Order.query.filter_by(source=SOURCE_QR).count()
+
+    response = client.post(
+        "/api/v1/public/qr/test-token-meja-1/orders",
+        json={
+            "customer_name": "Pelanggan Uji",
+            "payment_method": "QRIS",
+            "items": [{"menu_id": menu_id, "quantity": 1}],
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["message"] == "Pesanan QR dibayar di kasir"
+    with client.application.app_context():
+        assert Order.query.filter_by(source=SOURCE_QR).count() == initial_count
+
+
+def test_qr_menu_exposes_only_delivery_channels_with_valid_links(client):
+    admin_headers = _login(client, "admin", "admin123")
+    client.post(
+        "/api/v1/channels",
+        headers=admin_headers,
+        json={"name": "GoFood", "code": "GOFOOD_LINK"},
+    )
+    configured = client.post(
+        "/api/v1/channels",
+        headers=admin_headers,
+        json={
+            "name": "GrabFood",
+            "code": "GRABFOOD_LINK",
+            "delivery_url": "https://food.grab.com/",
+        },
+    )
+
+    response = client.get(
+        "/api/v1/public/qr/test-token-meja-1/menu"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["data"]["delivery_channels"] == [{
+        "id": configured.get_json()["data"]["id"],
+        "name": "GrabFood",
+        "url": "https://food.grab.com/",
+    }]
+
+
+def test_qr_order_stores_order_type_and_optional_phone(client):
+    menu = client.get(
+        "/api/v1/public/qr/test-token-meja-1/menu"
+    ).get_json()["data"]
+    response = client.post(
+        "/api/v1/public/qr/test-token-meja-1/orders",
+        json={
+            "customer_name": "Pelanggan Uji",
+            "customer_phone": "08123456789",
+            "order_type": "DINE_IN",
+            "items": [{
+                "menu_id": menu["categories"][0]["menus"][0]["id"],
+                "quantity": 1,
+            }],
+        },
+    )
+
+    assert response.status_code == 201
+    order_id = response.get_json()["data"]["order_id"]
+    with client.application.app_context():
+        order = db.session.get(Order, order_id)
+        assert order.order_type == "DINE_IN"
+        assert order.customer_phone == "08123456789"
+        assert order.table_id is None
+
+    pending = client.get(
+        "/api/v1/orders/pending-approval",
+        headers=_login(client, "kasir", "kasir123"),
+    )
+    pending_order = next(
+        item for item in pending.get_json()["data"] if item["id"] == order_id
+    )
+    assert pending_order["customer_phone"] == "08123456789"
+    assert pending_order["order_type"] == "DINE_IN"
+
+
+def test_channel_delivery_url_rejects_non_http_schemes(client):
+    response = client.post(
+        "/api/v1/channels",
+        headers=_login(client, "admin", "admin123"),
+        json={
+            "name": "Unsafe Link",
+            "code": "UNSAFE_LINK",
+            "delivery_url": "javascript:alert(1)",
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["message"] == (
+        "Link delivery harus berupa URL HTTP atau HTTPS"
+    )
 
 
 def test_qr_order_idempotency_returns_existing_order(client):
     menu = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
     payload = {
+        "customer_name": "Pelanggan Uji",
         "payment_method": "TUNAI",
         "items": [{"menu_id": menu["categories"][0]["menus"][0]["id"], "quantity": 1}]
     }
@@ -1185,6 +2440,7 @@ def test_qr_order_rate_limit_returns_json_error(client):
     client.application.config["QR_ORDER_RATE_LIMIT"] = "2 per minute"
     menu = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
     payload = {
+        "customer_name": "Pelanggan Uji",
         "payment_method": "TUNAI",
         "items": [{"menu_id": menu["categories"][0]["menus"][0]["id"], "quantity": 1}]
     }
@@ -1207,6 +2463,7 @@ def test_qr_order_rate_limit_is_also_scoped_to_table(client):
     client.application.config["QR_ORDER_TABLE_RATE_LIMIT"] = "1 per minute"
     menu = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
     payload = {
+        "customer_name": "Pelanggan Uji",
         "payment_method": "TUNAI",
         "items": [{"menu_id": menu["categories"][0]["menus"][0]["id"], "quantity": 1}]
     }
@@ -1259,6 +2516,7 @@ def test_qr_order_persists_when_notifications_fail(client, monkeypatch):
     response = client.post(
         "/api/v1/public/qr/test-token-meja-1/orders",
         json={
+            "customer_name": "Pelanggan Uji",
             "payment_method": "TUNAI",
             "items": [{
                 "menu_id": menu["categories"][0]["menus"][0]["id"],
@@ -1274,21 +2532,36 @@ def test_qr_order_persists_when_notifications_fail(client, monkeypatch):
         assert order.status == STATUS_PENDING_APPROVAL
 
 
+def _create_legacy_qris_order(client, menu_id, quantity=1):
+    response = client.post(
+        "/api/v1/public/qr/test-token-meja-1/orders",
+        json={
+            "customer_name": "Pelanggan Uji",
+            "payment_method": "TUNAI",
+            "items": [{"menu_id": menu_id, "quantity": quantity}]
+        }
+    )
+    assert response.status_code == 201
+    order_data = response.get_json()["data"]
+    with client.application.app_context():
+        order = db.session.get(Order, order_data["order_id"])
+        order.status = STATUS_AWAITING_PAYMENT
+        db.session.commit()
+    return order_data
+
+
 def test_qris_payment_does_not_return_demo_qr_when_gateway_is_unconfigured(client):
     menu = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
     menu_id = menu["categories"][0]["menus"][0]["id"]
-    order_response = client.post(
-        "/api/v1/public/qr/test-token-meja-1/orders",
-        json={
-            "payment_method": "QRIS",
-            "items": [{"menu_id": menu_id, "quantity": 1}]
-        }
-    )
-    assert order_response.status_code == 201
-
-    order_id = order_response.get_json()["data"]["order_id"]
+    order = _create_legacy_qris_order(client, menu_id)
+    order_id = order["order_id"]
     payment_response = client.post(
         f"/api/v1/public/orders/{order_id}/create-payment"
+    )
+    assert payment_response.status_code == 401
+    payment_response = client.post(
+        f"/api/v1/public/orders/{order_id}/create-payment",
+        headers=_login(client, "kasir", "kasir123"),
     )
     assert payment_response.status_code == 503
     assert payment_response.get_json()["success"] is False
@@ -1318,17 +2591,10 @@ def test_qris_payment_creation_rejects_insufficient_recipe_stock(client, monkeyp
         db.session.commit()
 
     menu_data = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
-    order = client.post(
-        "/api/v1/public/qr/test-token-meja-1/orders",
-        json={
-            "payment_method": "QRIS",
-            "items": [{
-                "menu_id": menu_data["categories"][0]["menus"][0]["id"],
-                "quantity": 1
-            }]
-        }
+    order = _create_legacy_qris_order(
+        client, menu_data["categories"][0]["menus"][0]["id"]
     )
-    order_id = order.get_json()["data"]["order_id"]
+    order_id = order["order_id"]
     client.application.config["PAYMENT_GATEWAY_SERVER_KEY"] = "test-server-key"
 
     def no_existing_gateway_order(method, path, payload=None):
@@ -1336,7 +2602,10 @@ def test_qris_payment_creation_rejects_insufficient_recipe_stock(client, monkeyp
         raise PaymentGatewayError("Belum ada tagihan", status_code=404)
 
     monkeypatch.setattr("app.public.routes._midtrans_request", no_existing_gateway_order)
-    response = client.post(f"/api/v1/public/orders/{order_id}/create-payment")
+    response = client.post(
+        f"/api/v1/public/orders/{order_id}/create-payment",
+        headers=_login(client, "kasir", "kasir123"),
+    )
 
     assert response.status_code == 409
     assert "Stok bahan" in response.get_json()["message"]
@@ -1367,18 +2636,11 @@ def test_qris_payment_reserves_stock_until_gateway_settles(client, monkeypatch):
         ingredient_id = ingredient.id
 
     menu_data = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
-    order_response = client.post(
-        "/api/v1/public/qr/test-token-meja-1/orders",
-        json={
-            "payment_method": "QRIS",
-            "items": [{
-                "menu_id": menu_data["categories"][0]["menus"][0]["id"],
-                "quantity": 2
-            }]
-        }
+    order = _create_legacy_qris_order(
+        client, menu_data["categories"][0]["menus"][0]["id"], quantity=2
     )
-    order_id = order_response.get_json()["data"]["order_id"]
-    order_no = order_response.get_json()["data"]["order_no"]
+    order_id = order["order_id"]
+    order_no = order["order_no"]
     client.application.config["PAYMENT_GATEWAY_SERVER_KEY"] = "test-server-key"
     status_calls = 0
 
@@ -1397,12 +2659,19 @@ def test_qris_payment_reserves_stock_until_gateway_settles(client, monkeypatch):
         }
 
     monkeypatch.setattr("app.public.routes._midtrans_request", fake_gateway_request)
-    charge = client.post(f"/api/v1/public/orders/{order_id}/create-payment")
+    cashier_headers = _login(client, "kasir", "kasir123")
+    charge = client.post(
+        f"/api/v1/public/orders/{order_id}/create-payment",
+        headers=cashier_headers,
+    )
     with client.application.app_context():
         balance = StockBalance.query.filter_by(ingredient_id=ingredient_id).one()
         assert balance.current_stock == 3
 
-    polled = client.post(f"/api/v1/public/orders/{order_id}/poll-payment")
+    polled = client.post(
+        f"/api/v1/public/orders/{order_id}/poll-payment",
+        headers=cashier_headers,
+    )
 
     assert charge.status_code == 200
     assert polled.status_code == 200
@@ -1414,18 +2683,11 @@ def test_qris_payment_reserves_stock_until_gateway_settles(client, monkeypatch):
 
 def test_qris_payment_polling_processes_settlement_idempotently(client, monkeypatch):
     menu = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
-    order_response = client.post(
-        "/api/v1/public/qr/test-token-meja-1/orders",
-        json={
-            "payment_method": "QRIS",
-            "items": [{
-                "menu_id": menu["categories"][0]["menus"][0]["id"],
-                "quantity": 1
-            }]
-        }
+    order = _create_legacy_qris_order(
+        client, menu["categories"][0]["menus"][0]["id"]
     )
-    order_id = order_response.get_json()["data"]["order_id"]
-    order_no = order_response.get_json()["data"]["order_no"]
+    order_id = order["order_id"]
+    order_no = order["order_no"]
     client.application.config["PAYMENT_GATEWAY_SERVER_KEY"] = "test-server-key"
     monkeypatch.setattr(
         "app.public.routes._midtrans_request",
@@ -1437,8 +2699,15 @@ def test_qris_payment_polling_processes_settlement_idempotently(client, monkeypa
         }
     )
 
-    response = client.post(f"/api/v1/public/orders/{order_id}/poll-payment")
-    retry = client.post(f"/api/v1/public/orders/{order_id}/poll-payment")
+    cashier_headers = _login(client, "kasir", "kasir123")
+    response = client.post(
+        f"/api/v1/public/orders/{order_id}/poll-payment",
+        headers=cashier_headers,
+    )
+    retry = client.post(
+        f"/api/v1/public/orders/{order_id}/poll-payment",
+        headers=cashier_headers,
+    )
 
     assert response.status_code == 200
     assert retry.status_code == 200
@@ -1473,18 +2742,11 @@ def test_gateway_expiration_marks_order_expired(client, monkeypatch):
         ))
         db.session.commit()
         ingredient_id = ingredient.id
-    order_response = client.post(
-        "/api/v1/public/qr/test-token-meja-1/orders",
-        json={
-            "payment_method": "QRIS",
-            "items": [{
-                "menu_id": menu["categories"][0]["menus"][0]["id"],
-                "quantity": 1
-            }]
-        }
+    order = _create_legacy_qris_order(
+        client, menu["categories"][0]["menus"][0]["id"]
     )
-    order_id = order_response.get_json()["data"]["order_id"]
-    order_no = order_response.get_json()["data"]["order_no"]
+    order_id = order["order_id"]
+    order_no = order["order_no"]
     client.application.config["PAYMENT_GATEWAY_SERVER_KEY"] = "test-server-key"
 
     status_calls = 0
@@ -1507,7 +2769,10 @@ def test_gateway_expiration_marks_order_expired(client, monkeypatch):
         "app.public.routes._midtrans_request",
         fake_request
     )
-    charge = client.post(f"/api/v1/public/orders/{order_id}/create-payment")
+    charge = client.post(
+        f"/api/v1/public/orders/{order_id}/create-payment",
+        headers=_login(client, "kasir", "kasir123"),
+    )
     assert charge.status_code == 200
     callback = {
         "order_id": order_no,
@@ -1534,18 +2799,11 @@ def test_gateway_expiration_marks_order_expired(client, monkeypatch):
 
 def test_invalid_gateway_signature_is_rejected_before_provider_lookup(client, monkeypatch):
     menu = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
-    order_response = client.post(
-        "/api/v1/public/qr/test-token-meja-1/orders",
-        json={
-            "payment_method": "QRIS",
-            "items": [{
-                "menu_id": menu["categories"][0]["menus"][0]["id"],
-                "quantity": 1
-            }]
-        }
+    order = _create_legacy_qris_order(
+        client, menu["categories"][0]["menus"][0]["id"]
     )
-    order_id = order_response.get_json()["data"]["order_id"]
-    order_no = order_response.get_json()["data"]["order_no"]
+    order_id = order["order_id"]
+    order_no = order["order_no"]
     client.application.config["PAYMENT_GATEWAY_SERVER_KEY"] = "test-server-key"
 
     def unexpected_provider_call(*args, **kwargs):
@@ -1570,14 +2828,8 @@ def test_invalid_gateway_signature_is_rejected_before_provider_lookup(client, mo
 def test_qris_charge_uses_gateway_and_returns_its_qr_payload(client, monkeypatch):
     menu = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
     menu_id = menu["categories"][0]["menus"][0]["id"]
-    order_response = client.post(
-        "/api/v1/public/qr/test-token-meja-1/orders",
-        json={
-            "payment_method": "QRIS",
-            "items": [{"menu_id": menu_id, "quantity": 1}]
-        }
-    )
-    order_id = order_response.get_json()["data"]["order_id"]
+    order = _create_legacy_qris_order(client, menu_id)
+    order_id = order["order_id"]
     client.application.config["PAYMENT_GATEWAY_SERVER_KEY"] = "test-server-key"
 
     calls = []
@@ -1592,7 +2844,10 @@ def test_qris_charge_uses_gateway_and_returns_its_qr_payload(client, monkeypatch
         }
 
     monkeypatch.setattr("app.public.routes._midtrans_request", fake_request)
-    response = client.post(f"/api/v1/public/orders/{order_id}/pay")
+    response = client.post(
+        f"/api/v1/public/orders/{order_id}/pay",
+        headers=_login(client, "kasir", "kasir123"),
+    )
 
     assert response.status_code == 200
     assert response.get_json()["data"]["qris_content"] == "MIDTRANS-QR-PAYLOAD"
@@ -1603,15 +2858,9 @@ def test_qris_charge_uses_gateway_and_returns_its_qr_payload(client, monkeypatch
 def test_qris_webhook_validates_gateway_signature_amount_and_status(client, monkeypatch):
     menu = client.get("/api/v1/public/qr/test-token-meja-1/menu").get_json()["data"]
     menu_id = menu["categories"][0]["menus"][0]["id"]
-    order_response = client.post(
-        "/api/v1/public/qr/test-token-meja-1/orders",
-        json={
-            "payment_method": "QRIS",
-            "items": [{"menu_id": menu_id, "quantity": 1}]
-        }
-    )
-    order_id = order_response.get_json()["data"]["order_id"]
-    order_no = order_response.get_json()["data"]["order_no"]
+    order = _create_legacy_qris_order(client, menu_id)
+    order_id = order["order_id"]
+    order_no = order["order_no"]
     server_key = "test-server-key"
     client.application.config["PAYMENT_GATEWAY_SERVER_KEY"] = server_key
 
@@ -1656,8 +2905,57 @@ def test_qr_order_rejects_invalid_quantities(client):
     response = client.post(
         "/api/v1/public/qr/test-token-meja-1/orders",
         json={
+            "customer_name": "Pelanggan Uji",
             "payment_method": "TUNAI",
             "items": [{"menu_id": menu_id, "quantity": -1}]
         }
     )
     assert response.status_code == 400
+
+
+def test_receipt_template_can_be_read_and_updated_by_outlet_admin(client):
+    admin_headers = _login(client, "admin", "admin123")
+    cashier_headers = _login(client, "kasir", "kasir123")
+
+    default = client.get(
+        "/api/v1/orders/receipt-template",
+        headers=cashier_headers,
+    )
+    assert default.status_code == 200
+    assert default.get_json()["data"]["store_name"] == "JOU COFFEE"
+
+    denied = client.put(
+        "/api/v1/orders/receipt-template",
+        headers=cashier_headers,
+        json={"store_name": "Outlet Kasir"},
+    )
+    assert denied.status_code == 403
+
+    saved = client.put(
+        "/api/v1/orders/receipt-template",
+        headers=admin_headers,
+        json={
+            "store_name": "Jou Coffee Cabang",
+            "address": "Jl. Contoh No. 1",
+            "phone": "08123456789",
+            "header_text": "Selamat datang",
+            "footer_text": "Terima kasih",
+            "additional_note": "Simpan struk ini",
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.get_json()["data"]["store_name"] == "Jou Coffee Cabang"
+
+    reread = client.get(
+        "/api/v1/orders/receipt-template",
+        headers=cashier_headers,
+    )
+    assert reread.status_code == 200
+    assert reread.get_json()["data"]["footer_text"] == "Terima kasih"
+
+    invalid = client.put(
+        "/api/v1/orders/receipt-template",
+        headers=admin_headers,
+        json={"store_name": " "},
+    )
+    assert invalid.status_code == 400

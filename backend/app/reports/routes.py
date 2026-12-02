@@ -6,6 +6,7 @@ from sqlalchemy import func, extract
 from app.extensions import db
 from app.common.response import api_response, error_response
 from app.common.auth import role_required, ALL_ROLES, ROLE_ADMIN, ROLE_SUPER_ADMIN
+from app.common.date_ranges import parse_report_period, serialize_utc_datetime
 from app.orders.models import (
     Order, OrderItem, Payment,
     STATUS_APPROVED, STATUS_PREPARING, STATUS_READY, STATUS_COMPLETED
@@ -110,6 +111,87 @@ def get_sales_report():
             "total_platform_commission": float(total_commission)
         },
         "orders": orders_list
+    })
+
+
+@reports_bp.route("/v3/sales-items", methods=["GET"])
+@jwt_required()
+@role_required(*ALL_ROLES)
+def sales_items_v3():
+    start_date_str = request.args.get("start_date")
+    end_date_str = request.args.get("end_date")
+    payment_method = request.args.get("payment_method")
+    temperature_type = request.args.get("temperature_type")
+    query = Order.query.filter(
+        Order.deleted_at.is_(None),
+        Order.status.in_(VALID_REPORT_STATUSES),
+    )
+    try:
+        start, end = parse_report_period(
+            start_date_str,
+            end_date_str,
+            request.args.get("start_datetime"),
+            request.args.get("end_datetime"),
+        )
+    except ValueError as error:
+        return error_response(str(error), 400)
+    if start:
+        query = query.filter(Order.created_at >= start)
+    if end:
+        query = query.filter(Order.created_at < end)
+    if payment_method:
+        query = query.filter(Order.payments.any(
+            Payment.payment_method == payment_method.upper()
+        ))
+    rows = []
+    hot_total = Decimal("0.00")
+    iced_total = Decimal("0.00")
+    cash_total = Decimal("0.00")
+    qris_total = Decimal("0.00")
+    for order in query.order_by(Order.created_at.desc()).all():
+        paid_methods = sorted({
+            payment.payment_method
+            for payment in order.payments
+            if payment.status == "PAID"
+        })
+        method = paid_methods[0] if paid_methods else "CASH"
+        if method in {"TUNAI", "CASH"}:
+            cash_total += order.total
+        if "QRIS" in method:
+            qris_total += order.total
+        for item in order.items:
+            if temperature_type and item.temperature_type != temperature_type.upper():
+                continue
+            if item.temperature_type == "HOT":
+                hot_total += item.subtotal
+            elif item.temperature_type == "ICED":
+                iced_total += item.subtotal
+            rows.append({
+                "order_id": order.id,
+                "tanggal": order.created_at.date().isoformat() if order.created_at else None,
+                "waktu": (
+                    serialize_utc_datetime(order.created_at)
+                    if order.created_at else None
+                ),
+                "invoice": order.order_no,
+                "menu": item.item_name,
+                "qty": float(item.quantity),
+                "harga": float(item.unit_price),
+                "total": float(item.subtotal),
+                "diskon": float(item.discount),
+                "temperature_type": item.temperature_type,
+                "payment_method": method,
+                "customer_name": order.customer_name,
+                "hpp": float(item.hpp_at_transaction),
+            })
+    return api_response({
+        "items": rows,
+        "total_transactions": len({row["order_id"] for row in rows}),
+        "total_revenue": float(sum((Decimal(str(row["total"])) for row in rows), Decimal("0.00"))),
+        "hot": float(hot_total),
+        "iced": float(iced_total),
+        "cash": float(cash_total),
+        "qris": float(qris_total),
     })
 
 
@@ -260,5 +342,113 @@ def get_profit_report():
         "total_cogs": float(total_cogs),
         "gross_profit": float(gross_profit),
         "margin_percentage": float(margin_percent)
+    })
+
+
+def _report_period_query(query, start_date_str, end_date_str):
+    try:
+        start, end = parse_report_period(
+            start_date_str,
+            end_date_str,
+            request.args.get("start_datetime"),
+            request.args.get("end_datetime"),
+        )
+    except ValueError as error:
+        return None, str(error)
+    if start:
+        query = query.filter(Order.created_at >= start)
+    if end:
+        query = query.filter(Order.created_at < end)
+    return query, None
+
+
+@reports_bp.route("/v3/sales-summary", methods=["GET"])
+@jwt_required()
+@role_required(*ALL_ROLES)
+def sales_summary_v3():
+    payment_method = request.args.get("payment_method")
+    temperature_type = request.args.get("temperature_type")
+    query = Order.query.filter(
+        Order.deleted_at.is_(None),
+        Order.status.in_(VALID_REPORT_STATUSES),
+    )
+    query, error = _report_period_query(
+        query,
+        request.args.get("start_date"),
+        request.args.get("end_date"),
+    )
+    if error:
+        return error_response(error, 400)
+    if payment_method:
+        query = query.filter(Order.payments.any(
+            Payment.payment_method == payment_method.upper()
+        ))
+    orders = query.all()
+    total_sales = sum((order.total for order in orders), Decimal("0.00"))
+    total_items = Decimal("0.00")
+    total_hpp = Decimal("0.00")
+    hot_sales = Decimal("0.00")
+    iced_sales = Decimal("0.00")
+    hot_items = Decimal("0.00")
+    iced_items = Decimal("0.00")
+    menu_totals = {}
+    menu_quantities = {}
+    customer_totals = {}
+    for order in orders:
+        customer_key = " ".join((order.customer_name or "").strip().lower().split())
+        if customer_key:
+            customer_totals[customer_key] = customer_totals.get(customer_key, Decimal("0.00")) + order.total
+        for item in order.items:
+            if temperature_type and item.temperature_type != temperature_type.upper():
+                continue
+            quantity = item.quantity
+            total_items += quantity
+            total_hpp += item.hpp_at_transaction * quantity
+            item_sales = item.subtotal
+            menu_totals[item.item_name] = menu_totals.get(item.item_name, Decimal("0.00")) + item_sales
+            menu_quantities[item.item_name] = menu_quantities.get(
+                item.item_name, Decimal("0.00")
+            ) + quantity
+            if item.temperature_type == "HOT":
+                hot_items += quantity
+                hot_sales += item_sales
+            elif item.temperature_type == "ICED":
+                iced_items += quantity
+                iced_sales += item_sales
+    top_menus = [
+        {
+            "name": name,
+            "sales": float(sales),
+            "quantity": float(menu_quantities[name]),
+        }
+        for name, sales in sorted(
+            menu_totals.items(),
+            key=lambda entry: entry[1],
+            reverse=True,
+        )[:10]
+    ]
+    top_customers = [
+        {"name": name.title(), "total": float(total)}
+        for name, total in sorted(
+            customer_totals.items(),
+            key=lambda entry: entry[1],
+            reverse=True,
+        )[:10]
+    ]
+    transaction_count = len(orders)
+    start_date = datetime.strptime(request.args["start_date"], "%Y-%m-%d").date() if request.args.get("start_date") else datetime.now(timezone.utc).date()
+    end_date = datetime.strptime(request.args["end_date"], "%Y-%m-%d").date() if request.args.get("end_date") else start_date
+    day_count = max((end_date - start_date).days + 1, 1)
+    return api_response({
+        "total_transactions": transaction_count,
+        "total_items": float(total_items),
+        "total_sales": float(total_sales),
+        "average_transaction": float(total_sales / transaction_count) if transaction_count else 0.0,
+        "average_per_day": float(total_sales / day_count),
+        "hot": {"total": float(hot_sales), "items": float(hot_items)},
+        "iced": {"total": float(iced_sales), "items": float(iced_items)},
+        "total_hpp": float(total_hpp),
+        "top_menus": top_menus,
+        "top_customers": top_customers,
     })
 

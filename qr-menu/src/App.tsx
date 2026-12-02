@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { QRCodeSVG } from 'qrcode.react'
+import { io } from 'socket.io-client'
 import {
-  createQrisPayment,
   createQrOrder,
   getErrorMessage,
   getMenu,
@@ -17,6 +16,7 @@ import './App.css'
 type CartLine = {
   menu: MenuItem
   variantId: string
+  temperatureType: 'HOT' | 'ICED'
   modifierIds: string[]
   quantity: number
 }
@@ -28,7 +28,8 @@ const currency = new Intl.NumberFormat('id-ID', {
 })
 
 function readTableToken(): string {
-  const pathToken = window.location.pathname.split('/').filter(Boolean)[0]
+  const pathParts = window.location.pathname.split('/').filter(Boolean)
+  const pathToken = pathParts[0] === 'qr' ? pathParts[1] : pathParts[0]
   return new URLSearchParams(window.location.search).get('token') || pathToken || ''
 }
 
@@ -38,20 +39,21 @@ function App() {
   const [loading, setLoading] = useState(Boolean(token))
   const [isOnline, setIsOnline] = useState(navigator.onLine)
   const [loadError, setLoadError] = useState('')
+  const [refreshError, setRefreshError] = useState('')
   const [cart, setCart] = useState<CartLine[]>([])
   const [editingMenu, setEditingMenu] = useState<MenuItem | null>(null)
   const [selectedVariant, setSelectedVariant] = useState('')
+  const [selectedTemperature, setSelectedTemperature] = useState<'HOT' | 'ICED'>('HOT')
   const [selectedModifiers, setSelectedModifiers] = useState<string[]>([])
   const [customerName, setCustomerName] = useState('')
-  const [orderType, setOrderType] = useState<'DINE_IN' | 'TAKE_AWAY'>('DINE_IN')
-  const [paymentMethod, setPaymentMethod] = useState<'TUNAI' | 'QRIS'>('TUNAI')
+  const [customerPhone, setCustomerPhone] = useState('')
+  const [orderType, setOrderType] = useState<
+    'DINE_IN' | 'TAKE_AWAY' | 'DELIVERY'
+  >('TAKE_AWAY')
   const [submitting, setSubmitting] = useState(false)
   const [checkoutError, setCheckoutError] = useState('')
   const [order, setOrder] = useState<OrderStatus | null>(null)
-  const [qrisContent, setQrisContent] = useState('')
-  const [qrisImageData, setQrisImageData] = useState('')
-  const [qrisError, setQrisError] = useState('')
-  const [qrisBusy, setQrisBusy] = useState(false)
+  const [orderError, setOrderError] = useState('')
 
   useEffect(() => {
     const updateOnline = () => setIsOnline(navigator.onLine)
@@ -87,6 +89,69 @@ function App() {
   const paymentStatus = order?.payment_status
   const orderStatus = order?.status
   useEffect(() => {
+    if (!token) return
+    let active = true
+
+    const configuredApiUrl = import.meta.env.VITE_API_BASE_URL
+    const serverOrigin = configuredApiUrl?.startsWith('http')
+      ? new URL(configuredApiUrl).origin
+      : window.location.origin
+    const socket = io(`${serverOrigin}/public`, { transports: ['websocket'] })
+
+    const refreshMenu = () => {
+      void getMenu(token)
+        .then((updatedMenu) => {
+          if (!active) return
+          setMenu(updatedMenu)
+          setCart((current) =>
+            current.map((line) => {
+              const updatedItem = updatedMenu.categories
+                .flatMap((category) => category.menus)
+                .find((item) => item.id === line.menu.id)
+              return updatedItem ? { ...line, menu: updatedItem } : line
+            }),
+          )
+          setRefreshError('')
+        })
+        .catch((error: unknown) => {
+          if (active) {
+            setRefreshError(`Menu belum berhasil diperbarui. ${getErrorMessage(error)}`)
+          }
+        })
+    }
+
+    socket.on('connect', () => {
+      refreshMenu()
+      if (orderId) socket.emit('watch_order', { order_id: orderId })
+    })
+    socket.on('menu_changed', refreshMenu)
+    socket.on('order_updated', (payload: { order_id?: string }) => {
+      if (!active || !orderId || payload.order_id !== orderId) return
+      void getOrderStatus(orderId)
+        .then((status) => {
+          if (!active) return
+          setOrder(status)
+          if (status.payment_status === 'PAID') setOrderError('')
+        })
+        .catch((error: unknown) => {
+          if (active) {
+            setOrderError(`Status pesanan belum dapat diperbarui. ${getErrorMessage(error)}`)
+          }
+        })
+    })
+    socket.on('watch_error', (payload: { message?: string }) => {
+      if (active) {
+        setOrderError(payload.message || 'Pembaruan status pesanan tidak tersedia.')
+      }
+    })
+
+    return () => {
+      active = false
+      socket.disconnect()
+    }
+  }, [token, orderId])
+
+  useEffect(() => {
     if (
       !orderId ||
       paymentStatus === 'PAID' ||
@@ -98,12 +163,12 @@ function App() {
       getOrderStatus(orderId)
         .then((status) => {
           setOrder(status)
-          if (status.payment_status === 'PAID') setQrisError('')
+        if (status.payment_status === 'PAID') setOrderError('')
         })
         .catch((error: unknown) => {
-          setQrisError(`Status pesanan belum dapat diperbarui. ${getErrorMessage(error)}`)
+        setOrderError(`Status pesanan belum dapat diperbarui. ${getErrorMessage(error)}`)
         })
-    }, 5000)
+    }, 30000)
     return () => window.clearInterval(timer)
   }, [orderId, paymentStatus, orderStatus])
 
@@ -124,6 +189,7 @@ function App() {
   function openMenuOptions(item: MenuItem) {
     setEditingMenu(item)
     setSelectedVariant(item.variants[0]?.id ?? '')
+    setSelectedTemperature(item.temperature_type === 'ICED_ONLY' ? 'ICED' : 'HOT')
     setSelectedModifiers([])
   }
 
@@ -157,6 +223,7 @@ function App() {
     const line: CartLine = {
       menu: editingMenu,
       variantId: selectedVariant,
+      temperatureType: selectedTemperature,
       modifierIds: selectedModifiers,
       quantity: 1,
     }
@@ -165,6 +232,7 @@ function App() {
         (item) =>
           item.menu.id === line.menu.id &&
           item.variantId === line.variantId &&
+          item.temperatureType === line.temperatureType &&
           [...item.modifierIds].sort().join(',') === [...line.modifierIds].sort().join(','),
       )
       if (!existing) return [...current, line]
@@ -190,23 +258,26 @@ function App() {
 
   async function submitOrder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!token || !cart.length) return
-    if (orderType === 'TAKE_AWAY' && !customerName.trim()) {
-      setCheckoutError('Nama untuk dipanggil wajib diisi untuk pesanan Take Away.')
+    if (!token || !cart.length || orderType === 'DELIVERY') return
+    if (!customerName.trim()) {
+      setCheckoutError('Nama Pelanggan wajib diisi.')
       return
     }
     setSubmitting(true)
     setCheckoutError('')
-    setQrisError('')
+    setOrderError('')
     try {
       const created = await createQrOrder(token, {
         customer_name: customerName.trim(),
+        ...(customerPhone.trim()
+          ? { customer_phone: customerPhone.trim() }
+          : {}),
         order_type: orderType,
-        payment_method: paymentMethod,
         items: cart.map((line) => ({
           menu_id: line.menu.id,
           item_name: line.menu.name,
           quantity: line.quantity,
+          temperature_type: line.temperatureType,
           ...(line.variantId ? { variant_id: line.variantId } : {}),
           modifier_ids: line.modifierIds,
         })),
@@ -218,18 +289,10 @@ function App() {
         status: created.status,
         payment_status: 'UNPAID',
         customer_name: customerName.trim(),
+        order_type: orderType,
         total: created.total,
       }
       setOrder(initialOrder)
-      if (paymentMethod === 'QRIS') {
-        try {
-          const payment = await createQrisPayment(created.order_id)
-          setQrisContent(payment.qris_content ?? '')
-          setQrisImageData(payment.qris_image_data ?? '')
-        } catch (error) {
-          setQrisError(`Pesanan dibuat, tetapi tagihan QRIS belum tersedia. ${getErrorMessage(error)}`)
-        }
-      }
     } catch (error) {
       setCheckoutError(getErrorMessage(error))
     } finally {
@@ -237,27 +300,12 @@ function App() {
     }
   }
 
-  async function retryQrisPayment() {
-    if (!order) return
-    setQrisBusy(true)
-    setQrisError('')
-    try {
-      const payment = await createQrisPayment(order.id)
-      setQrisContent(payment.qris_content ?? '')
-      setQrisImageData(payment.qris_image_data ?? '')
-    } catch (error) {
-      setQrisError(getErrorMessage(error))
-    } finally {
-      setQrisBusy(false)
-    }
-  }
-
   if (!token) {
     return (
       <main className="center-state">
         <div className="state-icon">!</div>
-        <h1>QR meja tidak valid</h1>
-        <p>Silakan pindai QR meja yang tersedia atau minta bantuan kasir.</p>
+        <h1>QR menu tidak valid</h1>
+        <p>Silakan pindai QR menu yang tersedia atau minta bantuan kasir.</p>
       </main>
     )
   }
@@ -277,31 +325,17 @@ function App() {
   if (order) {
     return (
       <main className="status-page">
-        <header className="brand-header"><div className="brand-mark">J</div><div><strong>Jou Coffee</strong><small>Pesanan Meja {menu.table.number}</small></div></header>
+        <header className="brand-header"><div className="brand-mark">J</div><div><strong>Jou Coffee</strong><small>Pesanan menu QR</small></div></header>
         <section className="status-card">
           <div className="state-icon success">✓</div>
           <p className="eyebrow">NOMOR PESANAN</p>
           <h1>{order.order_no}</h1>
           <div className="status-pill">{statusLabel(order.status, order.payment_status)}</div>
-          <p className="status-copy">{statusDescription(order.status, order.payment_status, paymentMethod)}</p>
+          <p className="status-copy">{statusDescription(order.status, order.payment_status)}</p>
           <strong className="status-total">{currency.format(order.total)}</strong>
-          {paymentMethod === 'QRIS' && order.payment_status !== 'PAID' && (qrisContent || qrisImageData) && (
-            <div className="qris-box">
-              {qrisImageData
-                ? <img src={qrisImageData} alt="QRIS pembayaran" />
-                : <QRCodeSVG value={qrisContent} size={208} includeMargin />}
-              <p>Scan QRIS ini untuk melanjutkan pembayaran.</p>
-              <small>Status pembayaran diperbarui otomatis setelah server mengonfirmasi pembayaran.</small>
-            </div>
-          )}
-          {qrisError && <p className="inline-error">{qrisError}</p>}
-          {paymentMethod === 'QRIS' && order.payment_status !== 'PAID' && !qrisContent && !qrisImageData && (
-            <button className="button secondary wide" disabled={qrisBusy || !isOnline} onClick={retryQrisPayment}>
-              {qrisBusy ? 'Menyiapkan tagihan...' : 'Coba buat tagihan QRIS lagi'}
-            </button>
-          )}
+          {orderError && <p className="inline-error">{orderError}</p>}
           {order.status === 'REJECTED' && <p className="inline-error">Pesanan ditolak. Silakan hubungi kasir untuk bantuan.</p>}
-          <button className="button primary wide" onClick={() => { setOrder(null); setQrisContent(''); setQrisImageData(''); setQrisError('') }}>Kembali ke menu</button>
+          <button className="button primary wide" onClick={() => { setOrder(null); setOrderError('') }}>Kembali ke menu</button>
         </section>
       </main>
     )
@@ -311,10 +345,11 @@ function App() {
     <div className="page">
       <header className="brand-header">
         <div className="brand-mark">J</div>
-        <div><strong>Jou Coffee</strong><small>Menu digital · Meja {menu.table.number}</small></div>
+        <div><strong>Jou Coffee</strong><small>Menu digital · Pesan dan bayar di kasir</small></div>
         <span className={`online-indicator ${isOnline ? '' : 'offline'}`}><i /> {isOnline ? 'Online' : 'Offline'}</span>
       </header>
       {!isOnline && <p className="offline-banner">Koneksi terputus. QR menu memerlukan internet; silakan hubungi kasir untuk memesan.</p>}
+      {refreshError && <p className="offline-banner">{refreshError}</p>}
       <section className="welcome">
         <p className="eyebrow">SELAMAT DATANG</p>
         <h1>Temukan kopi<br />favoritmu.</h1>
@@ -329,14 +364,14 @@ function App() {
                 {category.menus.map((item) => (
                   <article className={`menu-card ${!item.is_available ? 'unavailable' : ''}`} key={item.id}>
                     <div className="menu-art">
-                      {item.image_url ? <img src={item.image_url} alt="" loading="lazy" /> : <span>☕</span>}
+                      <span>☕</span>
                       {!item.is_available && <label>Habis</label>}
                     </div>
                     <div className="menu-card-content">
                       <h3>{item.name}</h3>
                       <p>{item.description || (item.variants.length ? `${item.variants.length} pilihan ukuran` : 'Freshly brewed for you')}</p>
                       <div className="menu-card-bottom"><strong>{currency.format(item.base_price)}</strong>
-                        <button aria-label={`Pilih ${item.name}`} disabled={!item.is_available} onClick={() => openMenuOptions(item)}>+</button>
+                        <button aria-label={`Tambah ${item.name} ke keranjang`} disabled={!item.is_available} onClick={() => openMenuOptions(item)}>Tambah</button>
                       </div>
                     </div>
                   </article>
@@ -346,36 +381,119 @@ function App() {
           ))}
         </section>
         <aside className="checkout-panel">
-          <div className="section-heading"><h2>Pesananmu</h2><span>{cart.reduce((sum, item) => sum + item.quantity, 0)} item</span></div>
+          <div className="section-heading"><h2>Keranjang</h2><span>{cart.reduce((sum, item) => sum + item.quantity, 0)} item</span></div>
           {cart.length === 0 ? <div className="empty-cart"><span>🛍</span><p>Keranjangmu masih kosong.</p><small>Pilih menu favorit untuk memulai.</small></div> : (
             <ul className="cart-list">
               {cart.map((line, index) => {
                 const variant = line.menu.variants.find((item) => item.id === line.variantId)
                 return <li key={`${line.menu.id}-${line.variantId}-${index}`}>
-                  <div className="cart-info"><strong>{line.menu.name}</strong><small>{variant?.name || 'Regular'}</small><b>{currency.format(line.menu.base_price + (variant?.price_adjustment ?? 0) + (menu?.modifier_groups.flatMap((group) => group.modifiers).filter((modifier) => line.modifierIds.includes(modifier.id)).reduce((sum, modifier) => sum + modifier.price, 0) ?? 0))}</b></div>
+                  <div className="cart-info"><strong>{line.menu.name}</strong><small>{line.temperatureType === 'HOT' ? 'Hot' : 'Iced'} · {variant?.name || 'Regular'}</small><b>{currency.format(line.menu.base_price + (variant?.price_adjustment ?? 0) + (menu?.modifier_groups.flatMap((group) => group.modifiers).filter((modifier) => line.modifierIds.includes(modifier.id)).reduce((sum, modifier) => sum + modifier.price, 0) ?? 0))}</b></div>
                   <div className="quantity"><button aria-label="Kurangi jumlah" onClick={() => updateQuantity(index, -1)}>−</button><span>{line.quantity}</span><button aria-label="Tambah jumlah" onClick={() => updateQuantity(index, 1)}>+</button></div>
                 </li>
               })}
             </ul>
           )}
           <form onSubmit={submitOrder}>
-            <label className="field-label" htmlFor="order-type">Pesanan untuk</label>
-            <select id="order-type" value={orderType} onChange={(event) => setOrderType(event.target.value as 'DINE_IN' | 'TAKE_AWAY')}>
-              <option value="DINE_IN">Makan di tempat · Meja {menu.table.number}</option>
-              <option value="TAKE_AWAY">Bawa pulang</option>
-            </select>
-            {orderType === 'TAKE_AWAY' && <input aria-label="Nama untuk pesanan" placeholder="Nama untuk dipanggil (opsional)" value={customerName} onChange={(event) => setCustomerName(event.target.value)} />}
-            <label className="field-label">Metode pembayaran</label>
-            <div className="payment-options">
-              <button type="button" className={paymentMethod === 'TUNAI' ? 'payment-option active' : 'payment-option'} onClick={() => setPaymentMethod('TUNAI')}><span>💵</span><b>Tunai</b></button>
-              <button type="button" className={paymentMethod === 'QRIS' ? 'payment-option active' : 'payment-option'} onClick={() => setPaymentMethod('QRIS')}><span>▦</span><b>QRIS</b></button>
-            </div>
+            <fieldset className="order-type-fieldset">
+              <legend className="field-label">Kategori pesanan</legend>
+              <div className="order-type-options">
+                <label
+                  className={`order-type-option ${orderType === 'DINE_IN' ? 'selected' : ''}`}
+                >
+                  <input
+                    type="radio"
+                    name="order_type"
+                    value="DINE_IN"
+                    checked={orderType === 'DINE_IN'}
+                    onChange={() => setOrderType('DINE_IN')}
+                  />
+                  <span>Dine In</span>
+                </label>
+                <label
+                  className={`order-type-option ${orderType === 'TAKE_AWAY' ? 'selected' : ''}`}
+                >
+                  <input
+                    type="radio"
+                    name="order_type"
+                    value="TAKE_AWAY"
+                    checked={orderType === 'TAKE_AWAY'}
+                    onChange={() => setOrderType('TAKE_AWAY')}
+                  />
+                  <span>Take Away</span>
+                </label>
+                <label
+                  className={`order-type-option ${orderType === 'DELIVERY' ? 'selected' : ''}`}
+                >
+                  <input
+                    type="radio"
+                    name="order_type"
+                    value="DELIVERY"
+                    checked={orderType === 'DELIVERY'}
+                    onChange={() => setOrderType('DELIVERY')}
+                  />
+                  <span>Delivery</span>
+                </label>
+              </div>
+            </fieldset>
+            <label className="field-label" htmlFor="customer-name">Nama pelanggan</label>
+            <input
+              id="customer-name"
+              aria-label="Nama Pelanggan"
+              name="customer_name"
+              placeholder="Nama Pelanggan"
+              required
+              value={customerName}
+              onChange={(event) => setCustomerName(event.target.value)}
+            />
+            <label className="field-label" htmlFor="customer-phone">
+              Nomor HP <small>(opsional)</small>
+            </label>
+            <input
+              id="customer-phone"
+              aria-label="Nomor HP (opsional)"
+              name="customer_phone"
+              type="tel"
+              maxLength={32}
+              placeholder="Nomor HP"
+              value={customerPhone}
+              onChange={(event) => setCustomerPhone(event.target.value)}
+            />
             {checkoutError && <p className="inline-error">{checkoutError}</p>}
-            <div className="total-row"><span>Total pembayaran</span><strong>{currency.format(total)}</strong></div>
-            <button className="button primary wide" disabled={!cart.length || submitting || !isOnline}>
-              {submitting ? 'Mengirim pesanan...' : paymentMethod === 'QRIS' ? 'Lanjut ke pembayaran' : 'Pesan sekarang'}
-            </button>
-            <small className="secure-note">Pembayaran dikonfirmasi oleh sistem Jou Coffee.</small>
+            <div className="total-row"><span>Total pesanan</span><strong>{currency.format(total)}</strong></div>
+            {orderType === 'DELIVERY' ? (
+              <div className="delivery-channel-list">
+                <p className="secure-note">Pilih channel untuk melanjutkan pesanan delivery.</p>
+                {(menu.delivery_channels ?? []).length ? (
+                  (menu.delivery_channels ?? []).map((channel) => (
+                    <a
+                      className="button secondary wide delivery-channel-link"
+                      href={channel.url}
+                      key={channel.id}
+                      rel="noreferrer"
+                      onClick={(event) => {
+                        if (!customerName.trim()) {
+                          event.preventDefault()
+                          setCheckoutError('Nama Pelanggan wajib diisi.')
+                        }
+                      }}
+                    >
+                      Pesan lewat {channel.name}
+                    </a>
+                  ))
+                ) : (
+                  <p className="inline-error">
+                    Belum ada link delivery yang diatur. Silakan pesan langsung di kasir.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <>
+                <button className="button primary wide" disabled={!cart.length || submitting || !isOnline}>
+                  {submitting ? 'Mengirim pesanan...' : 'Kirim pesanan ke kasir'}
+                </button>
+                <small className="secure-note">Pembayaran dilakukan langsung di kasir.</small>
+              </>
+            )}
           </form>
         </aside>
       </main>
@@ -384,7 +502,9 @@ function App() {
         groups={menu.modifier_groups}
         selectedVariant={selectedVariant}
         selectedModifiers={selectedModifiers}
+        selectedTemperature={selectedTemperature}
         onVariantChange={setSelectedVariant}
+        onTemperatureChange={setSelectedTemperature}
         onToggleModifier={toggleModifier}
         onClose={() => setEditingMenu(null)}
         onAdd={addItem}
@@ -394,14 +514,16 @@ function App() {
 }
 
 function MenuOptionsDialog({
-  menu, groups, selectedVariant, selectedModifiers, onVariantChange,
+  menu, groups, selectedVariant, selectedModifiers, selectedTemperature, onVariantChange, onTemperatureChange,
   onToggleModifier, onClose, onAdd,
 }: {
   menu: MenuItem
   groups: ModifierGroup[]
   selectedVariant: string
   selectedModifiers: string[]
+  selectedTemperature: 'HOT' | 'ICED'
   onVariantChange: (id: string) => void
+  onTemperatureChange: (temperature: 'HOT' | 'ICED') => void
   onToggleModifier: (group: ModifierGroup, modifier: Modifier) => void
   onClose: () => void
   onAdd: () => void
@@ -412,6 +534,25 @@ function MenuOptionsDialog({
       <section className="options-dialog" role="dialog" aria-modal="true" aria-labelledby="options-title" onClick={(event) => event.stopPropagation()}>
         <button className="dialog-close" aria-label="Tutup" onClick={onClose}>×</button>
         <p className="eyebrow">SESUAIKAN PESANAN</p><h2 id="options-title">{menu.name}</h2>
+        {menu.temperature_type === 'PILIHAN' && (
+          <fieldset>
+            <legend>Tipe Suhu</legend>
+            {(['HOT', 'ICED'] as const).map((temperature) => (
+              <label className="choice-row" key={temperature}>
+                <input
+                  type="radio"
+                  name="temperature"
+                  checked={selectedTemperature === temperature}
+                  onChange={() => onTemperatureChange(temperature)}
+                />
+                <span>{temperature === 'HOT' ? 'Hot' : 'Iced'}</span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {menu.temperature_type !== 'PILIHAN' && (
+          <p><strong>{menu.temperature_type === 'ICED_ONLY' ? 'Iced' : 'Hot'}</strong></p>
+        )}
         {menu.variants.length > 0 && <fieldset><legend>Pilihan ukuran</legend>{menu.variants.map((item) => <label className="choice-row" key={item.id}><input type="radio" name="variant" checked={selectedVariant === item.id} onChange={() => onVariantChange(item.id)} /><span>{item.name}</span><small>{item.price_adjustment > 0 ? `+${currency.format(item.price_adjustment)}` : ''}</small></label>)}</fieldset>}
         {groups.map((group) => <fieldset key={group.id}><legend>{group.name}{group.is_required && <small> · Wajib</small>}</legend>{group.modifiers.map((modifier) => <label className="choice-row" key={modifier.id}><input type="checkbox" checked={selectedModifiers.includes(modifier.id)} onChange={() => onToggleModifier(group, modifier)} /><span>{modifier.name}</span><small>{modifier.price ? `+${currency.format(modifier.price)}` : 'Gratis'}</small></label>)}</fieldset>)}
         <div className="dialog-footer"><strong>{currency.format(menu.base_price + (variant?.price_adjustment ?? 0))}</strong><button className="button primary" onClick={onAdd}>Tambah ke pesanan</button></div>
@@ -422,7 +563,7 @@ function MenuOptionsDialog({
 
 function statusLabel(status: string, paymentStatus: string): string {
   if (paymentStatus === 'PAID') return 'Pembayaran berhasil'
-  if (status === 'PENDING_APPROVAL') return 'Menunggu persetujuan kasir'
+  if (status === 'PENDING_APPROVAL') return 'Menunggu pembayaran di kasir'
   if (status === 'AWAITING_PAYMENT') return 'Menunggu pembayaran'
   if (status === 'APPROVED') return 'Pesanan diterima'
   if (status === 'PREPARING') return 'Sedang disiapkan'
@@ -431,10 +572,9 @@ function statusLabel(status: string, paymentStatus: string): string {
   return status.replaceAll('_', ' ')
 }
 
-function statusDescription(status: string, paymentStatus: string, method: 'TUNAI' | 'QRIS'): string {
+function statusDescription(status: string, paymentStatus: string): string {
   if (paymentStatus === 'PAID') return 'Terima kasih! Pembayaranmu sudah dikonfirmasi.'
-  if (status === 'PENDING_APPROVAL' && method === 'TUNAI') return 'Kasir akan memeriksa pesananmu. Silakan bayar tunai di kasir.'
-  if (status === 'AWAITING_PAYMENT') return 'Selesaikan pembayaran. Status akan diperbarui setelah pembayaran terverifikasi.'
+  if (status === 'PENDING_APPROVAL') return 'Pesanan sudah dikirim ke kasir. Silakan selesaikan pembayaran di kasir.'
   if (status === 'READY') return 'Pesananmu sudah siap. Silakan ambil di kasir.'
   if (status === 'PREPARING') return 'Barista kami sedang menyiapkan pesananmu.'
   return 'Pantau halaman ini untuk melihat perkembangan pesanan.'

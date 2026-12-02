@@ -27,7 +27,7 @@ Jou Coffee POS adalah aplikasi kasir mobile (Flutter) untuk satu outlet yang tet
 
 ## 3. Ruang Lingkup dan Asumsi
 
-**Masuk lingkup:** POS offline/online, tipe pesanan (Dine In, Take Away, Delivery), pesanan online manual, QR menu (pembayaran tunai dengan approval kasir, QRIS dengan auto-terima setelah lunas), laporan, pengeluaran, kas/shift, grafik penjualan, manajemen menu, bahan baku, resep, stok, manajemen pengguna, sinkronisasi offline-online.
+**Masuk lingkup:** POS offline/online, tipe pesanan (Dine In, Take Away, Delivery), pesanan online manual, QR menu untuk melihat menu dan mengirim pesanan yang dibayar di kasir, laporan, pengeluaran, kas/shift, grafik penjualan, manajemen menu, bahan baku, resep, stok, manajemen pengguna, sinkronisasi offline-online.
 
 **Di luar lingkup (fase lanjut):** multi-outlet (hanya gambaran di Lampiran A), integrasi API resmi GoFood/GrabFood/ShopeeFood, member dan voucher (konsep dari klien belum ada), dan integrasi akuntansi. Aplikasi mobile ditargetkan untuk Android dan iOS; dukungan sinkronisasi latar belakang harus mengikuti batasan masing-masing platform.
 
@@ -37,7 +37,7 @@ Jou Coffee POS adalah aplikasi kasir mobile (Flutter) untuk satu outlet yang tet
 - Printer struk thermal 58/80 mm via Bluetooth (ESC/POS).
 - Pesanan GoFood dkk. di tahap awal diinput manual oleh kasir, karena API resmi mereka butuh kemitraan.
 - QR menu membutuhkan internet di sisi server dan kasir, karena pelanggan memakai HP sendiri.
-- Pembayaran pesanan QR: tunai dibayar ke kasir, QRIS dibayar langsung oleh pelanggan lewat payment gateway (QRIS dinamis). Di kasir, QRIS memakai QRIS statis yang dikonfirmasi manual oleh kasir sehingga tetap bisa dipakai saat offline.
+- Pembayaran pesanan QR dilakukan di kasir. QR menu hanya untuk melihat menu dan mengirim pesanan; kasir mencatat pembayaran tunai atau QRIS statis, mencetak struk, lalu menerima pesanan.
 
 ## 4. Peran dan Hak Akses
 
@@ -86,7 +86,7 @@ Alur umum: aplikasi Flutter menulis ke SQLite lokal, lalu worker sinkronisasi me
 | Server | Gunicorn (gevent), Nginx, Redis | Redis untuk pub/sub SocketIO dan rate limit |
 | DB server | MySQL 8 (InnoDB, utf8mb4) | Sesuai kebutuhan Anda |
 | QR menu | Web ringan (PWA) | Pelanggan tanpa instal aplikasi |
-| Pembayaran | Payment gateway dengan QRIS dinamis (contoh: Midtrans, Xendit, DOKU) | Status lunas otomatis lewat webhook, tanpa menyimpan data pembayaran sendiri |
+| Pembayaran | Dicatat kasir menggunakan tunai atau QRIS statis | Web QR tidak membuat tagihan atau memproses pembayaran |
 
 ## 6. Strategi Offline-First dan Sinkronisasi
 
@@ -106,7 +106,7 @@ Prinsip: semua aksi kasir menulis ke SQLite dulu, sinkronisasi berjalan di latar
 | Indikator | Online / Offline / Menyinkronkan / N data menunggu |
 | Jam perangkat | Server mencatat waktu terima. Selisih lebih dari 5 menit ditandai |
 | Retensi lokal | Transaksi 90 hari terakhir. Sisanya hanya di server |
-| QRIS | Di QR menu, tagihan QRIS dibuat oleh server sehingga hanya tersedia saat online. QRIS statis di kasir dikonfirmasi manual dan tetap jalan offline |
+| QRIS | Pembayaran pesanan QR dicatat kasir menggunakan tunai atau QRIS statis; web QR tidak membuat tagihan atau menerima pembayaran |
 
 ## 7. Kebutuhan Fungsional
 
@@ -153,20 +153,20 @@ Prioritas: P0 = wajib rilis pertama, P1 = penting, P2 = nanti.
 
 | ID | Kebutuhan | Prioritas |
 | --- | --- | --- |
-| FR-Q1 | Admin membuat dan mencetak QR per meja (token unik, bisa di-regenerate) | P0 |
+| FR-Q1 | Admin membuat dan mencetak QR Menu (token unik, bisa di-regenerate); nomor meja tidak diperlukan | P0 |
 | FR-Q2 | Pelanggan scan lalu melihat menu aktif tanpa login dan tanpa instal | P0 |
-| FR-Q3 | Pilih tipe: Dine In (nomor meja terisi otomatis) atau Take Away (nama untuk dipanggil). Delivery tidak tersedia di QR menu karena hanya lewat platform | P0 |
-| FR-Q4 | Tunai: pesanan berstatus Menunggu Persetujuan dan semua perangkat kasir yang aktif menerima notifikasi suara, push, dan badge. QRIS: pesanan berstatus Menunggu Pembayaran sampai lunas | P0 |
-| FR-Q5 | Khusus pesanan tunai: kasir bisa Terima, Tolak (alasan wajib), atau edit dulu (misal hapus item habis) sebelum terima. Pesanan QRIS tidak butuh approval, otomatis diterima setelah lunas | P0 |
-| FR-Q6 | Setelah diterima (tunai: disetujui kasir, QRIS: otomatis setelah lunas), pesanan otomatis masuk laporan dan stok berkurang sesuai resep. Kasir mencetak nota dan tiket dapur | P0 |
-| FR-Q7 | Halaman status pelanggan: Menunggu Pembayaran atau Menunggu Persetujuan, Diterima, Diproses, Siap. Ada nomor antrean atau nama untuk dipanggil | P0 |
-| FR-Q8 | Pesanan tunai tanpa respons kasir, atau tagihan QRIS yang tidak dibayar, lebih dari N menit (default 10) menjadi Kedaluwarsa dan pelanggan diarahkan ke kasir | P1 |
-| FR-Q9 | Proteksi spam: rate limit per IP dan meja, token meja bertanda tangan | P0 |
-| FR-Q10 | Kasir menandai Siap dan Selesai. Untuk tunai, kasir mencatat uang diterima dan menyerahkan nota langsung ke pelanggan | P0 |
-| FR-Q11 | Di checkout pelanggan memilih metode bayar: Tunai atau QRIS | P0 |
-| FR-Q12 | QRIS: tagihan QRIS dinamis lewat payment gateway. Status lunas hanya dipercaya dari webhook yang terverifikasi (Lampiran B) | P0 |
-| FR-Q13 | Server memeriksa ketersediaan menu saat checkout sebelum tagihan dibuat, karena pesanan QRIS tidak melewati approval kasir | P0 |
-| FR-Q14 | Refund QRIS lewat gateway bila pesanan dibatalkan setelah lunas (PIN Admin) | P1 |
+| FR-Q3 | Pelanggan memilih menu dan mengirim pesanan tanpa memilih meja atau metode pembayaran. Delivery tidak tersedia di QR menu karena hanya lewat platform | P0 |
+| FR-Q4 | Pesanan QR berstatus Menunggu Pembayaran di Kasir dan mengirim notifikasi ke perangkat kasir | P0 |
+| FR-Q5 | Kasir mencatat pembayaran, mencetak struk, lalu menerima atau menolak pesanan (alasan wajib); kasir dapat mengedit pesanan sebelum menerimanya | P0 |
+| FR-Q6 | Setelah diterima, pesanan otomatis masuk laporan dan stok berkurang sesuai resep | P0 |
+| FR-Q7 | Halaman status pelanggan menunjukkan Menunggu Pembayaran di Kasir, Diterima, Diproses, dan Siap | P0 |
+| FR-Q8 | Pesanan yang tidak diproses kasir lebih dari N menit (default 10) menjadi Kedaluwarsa dan pelanggan diarahkan ke kasir | P1 |
+| FR-Q9 | Proteksi spam: rate limit per IP dan token QR bertanda tangan | P0 |
+| FR-Q10 | Kasir menandai Siap dan Selesai; struk dicetak setelah pembayaran dicatat | P0 |
+| FR-Q11 | Web QR tidak menampilkan pilihan atau pemrosesan pembayaran | P0 |
+| FR-Q12 | Kasir mencatat pembayaran tunai atau QRIS statis melalui aplikasi kasir | P0 |
+| FR-Q13 | Server memeriksa ketersediaan menu saat pesanan QR dikirim | P0 |
+| FR-Q14 | Refund atau void pembayaran ditangani dari aplikasi kasir sesuai hak akses | P1 |
 | FR-Q15 | Notifikasi pesanan QR dikirim ke perangkat kasir; bila push atau koneksi realtime tidak tersedia, aplikasi tetap menampilkan pesanan saat refresh/reconnect | P0 |
 
 ### 7.5 Laporan, Pengeluaran, Kas, dan Grafik
@@ -192,25 +192,23 @@ Prioritas: P0 = wajib rilis pertama, P1 = penting, P2 = nanti.
 | FR-M4 | Stok masuk (pembelian), penyesuaian, waste, dan stok opname | P0 |
 | FR-M5 | Pengurangan stok otomatis sesuai resep saat transaksi POS atau approval QR | P0 |
 | FR-M6 | Notifikasi stok menipis | P1 |
-| FR-M7 | Kelola meja, QR, dan akun kasir | P0 |
+| FR-M7 | Kelola QR Menu tanpa nomor meja dan akun kasir | P0 |
 | FR-M8 | Super Admin: akun Admin, pengaturan sistem (template struk, batas diskon), perangkat, audit log | P1 |
 | FR-M9 | Admin mengelola satuan bahan baku serta melakukan pembelian dan stok opname melalui alur yang tercatat | P0 |
 
 ## 8. Alur QR Menu dan Status Pesanan
 
-- Pelanggan scan QR meja dan menu terbuka. QR menu bersifat opsional, pelanggan juga boleh memesan langsung ke kasir.
-- Pelanggan memilih menu dan tipe pesanan (Dine In atau Take Away). Server memeriksa ketersediaan menu.
-- Di checkout pelanggan memilih metode bayar:
-- **QRIS:** server membuat tagihan QRIS dinamis (status **AWAITING_PAYMENT**). Setelah pelanggan membayar dan webhook gateway terverifikasi, pesanan otomatis **APPROVED** dengan payment_status **PAID**.
-- **Tunai:** status **PENDING_APPROVAL**. Perangkat kasir menerima notifikasi (FCM dan WebSocket), lalu kasir memilih Terima, Tolak, atau Edit. Jika diterima, status **APPROVED**.
-- Saat APPROVED, pesanan masuk laporan dan stok dipotong sesuai resep (stock_movements tipe SALE). Perangkat kasir menerima notifikasi dan kasir mencetak nota dan tiket dapur.
+- Pelanggan scan QR Menu tanpa nomor meja, lalu menu aktif terbuka. QR menu bersifat opsional, pelanggan juga boleh memesan langsung ke kasir.
+- Pelanggan memilih menu dan mengirim pesanan. Server memeriksa ketersediaan menu; pesanan berstatus **PENDING_APPROVAL** dan perangkat kasir menerima notifikasi (FCM dan WebSocket).
+- Kasir mencatat pembayaran tunai atau QRIS statis. Setelah pembayaran berhasil dicatat, kasir mencetak struk, lalu menerima atau menolak pesanan. Jika diterima, status menjadi **APPROVED**.
+- Saat APPROVED, pesanan masuk laporan dan stok dipotong sesuai resep (stock_movements tipe SALE).
 - Barista memproses (**PREPARING**), lalu **READY**. Pelanggan menunggu di meja atau dipanggil kasir.
-- Tunai: kasir menerima uang dan menyerahkan nota langsung ke pelanggan (UNPAID menjadi PAID). QRIS sudah lunas sejak awal. Setelah pesanan diterima pelanggan, status **COMPLETED**.
-- Jika dibatalkan setelah APPROVED: **CANCELLED/VOID** dengan PIN Admin. Stok dan laporan dikoreksi lewat movement lawan, bukan dengan menghapus data. Pesanan QRIS yang sudah lunas direfund lewat gateway.
+- Pembayaran dicatat oleh kasir sebelum pesanan diterima. Setelah pesanan diselesaikan, status menjadi **COMPLETED**.
+- Jika dibatalkan setelah APPROVED: **CANCELLED/VOID** dengan PIN Admin. Stok dan laporan dikoreksi lewat movement lawan, bukan dengan menghapus data.
 
 | Atribut | Nilai |
 | --- | --- |
-| order.status | AWAITING_PAYMENT, PENDING_APPROVAL, APPROVED, PREPARING, READY, COMPLETED, REJECTED, EXPIRED, CANCELLED |
+| order.status | PENDING_APPROVAL, APPROVED, PREPARING, READY, COMPLETED, REJECTED, EXPIRED, CANCELLED |
 | order.payment_status | UNPAID, PAID, REFUNDED |
 | order.source | POS, QR, ONLINE_PLATFORM |
 | order.order_type | DINE_IN, TAKE_AWAY, DELIVERY |
@@ -245,8 +243,8 @@ Prefiks /api/v1. Semua endpoint non-publik butuh JWT dan dicek izinnya di server
 | Katalog | GET /menus/catalog (semua role, read-only untuk POS). CRUD /menus, /categories, /modifiers, /channels (Admin ke atas) |
 | Inventori | GET /units. CRUD /ingredients, /recipes, /purchases. POST /stock/movements, /stock/opname (Admin ke atas) |
 | Transaksi | POST /orders, PATCH /orders/{id}/status, POST /orders/{id}/payments, POST /orders/{id}/void |
-| QR (kasir) | GET /orders/pending-approval, POST /orders/{id}/approve, POST /orders/{id}/reject |
-| QR (publik) | GET /public/qr/{token}/menu, POST /public/qr/{token}/orders, GET /public/orders/{id}/status, POST /public/orders/{id}/pay (buat tagihan QRIS), POST /public/payments/webhook (dari gateway) |
+| QR (kasir) | GET /orders/pending-approval, POST /orders/{id}/payments, POST /orders/{id}/approve, POST /orders/{id}/reject |
+| QR (publik) | GET /public/qr/{token}/menu, POST /public/qr/{token}/orders, GET /public/orders/{id}/status |
 | Keuangan | GET /expense-categories; CRUD /expense-categories untuk Admin ke atas. GET dan POST /expenses, /shifts, /cash-movements. PATCH dan DELETE hanya Admin ke atas |
 | Laporan | GET /reports/sales, /reports/cash-summary, /reports/charts, /reports/profit (Admin ke atas) |
 | Pengguna | /users (Admin: kasir, Super Admin: semua), /devices (daftar dan cabut perangkat), /audit-logs (Super Admin) |
@@ -280,7 +278,7 @@ Roadmap berikut mengelompokkan pekerjaan menurut kapabilitas produk. Fitur front
 | 1. MVP Kasir | S2–S6 | Auth dan role, master menu, POS offline, printer, sync engine, shift dan kas, pengeluaran |
 | 2. Online dan Laporan | S7–S9 | Pesanan online (GoFood dkk.), laporan, grafik penjualan |
 | 3. Inventori | S10–S12 | Bahan baku, resep, stok, pemotongan otomatis, opname |
-| 4. QR Menu | S13–S16 | QR per meja, web menu, notifikasi, approval kasir (tunai), pembayaran QRIS dinamis lewat gateway, tracking pelanggan |
+| 4. QR Menu | S13–S16 | QR Menu tanpa nomor meja, web menu, notifikasi pesanan, pembayaran dan cetak struk oleh kasir |
 | 5. Kesiapan Produksi | Setelah fitur inti | Selesaikan gap backend dan integrasi di bawah, uji Android/iOS dan perangkat outlet, UAT, backup/restore, keamanan, monitoring, dan persiapan rilis |
 
 Urutan fase adalah panduan, bukan estimasi jadwal. Rilis produksi hanya dilakukan setelah seluruh kriteria P0 pada tabel kesiapan produksi terpenuhi.
@@ -289,7 +287,7 @@ Urutan fase adalah panduan, bukan estimasi jadwal. Rilis produksi hanya dilakuka
 
 | Area | Pekerjaan yang harus diselesaikan | Kriteria selesai | Prioritas |
 | --- | --- | --- | --- |
-| QRIS dinamis | Pilih dan daftarkan merchant ke payment gateway; implementasikan pembuatan tagihan, verifikasi webhook, idempotensi, kedaluwarsa, rekonsiliasi, dan alur refund di backend | Pembayaran uji berhasil end-to-end di sandbox dan produksi; status lunas hanya berasal dari notifikasi gateway terverifikasi; nominal dan referensi transaksi cocok | P0 |
+| Pembayaran pesanan QR | Pastikan inbox kasir mencatat pembayaran tunai atau QRIS statis, mencetak struk, dan menerima pesanan secara konsisten | Pesanan QR tetap belum dibayar sampai kasir mencatat pembayaran; struk tercetak sebelum pesanan diterima | P0 |
 | Notifikasi pesanan QR | Konfigurasikan Firebase Cloud Messaging, token perangkat, izin notifikasi, dan penanganan notifikasi pada aplikasi | Pesanan baru memberi notifikasi pada perangkat yang terdaftar; kegagalan push tidak menghilangkan pesanan dari inbox dan status dapat diperbarui saat reconnect | P0 |
 | Sinkronisasi iOS | Uji sync saat aplikasi aktif, kembali ke foreground, koneksi pulih, serta background refresh best-effort; dokumentasikan batasan iOS | Transaksi antrean tetap tersimpan dan terkirim tanpa duplikasi; UI menunjukkan status antrean dan menyediakan sync manual | P0 |
 | API kategori pengeluaran | Sediakan endpoint baca/tulis kategori pengeluaran dan pastikan endpoint pembuatan pengeluaran menerima kategori | Kategori dapat dimuat dan pengeluaran baru tersimpan serta muncul kembali setelah refresh | P0 |
@@ -302,7 +300,7 @@ Urutan fase adalah panduan, bukan estimasi jadwal. Rilis produksi hanya dilakuka
 
 Gap berikut dicatat dari integrasi frontend dan backend yang tersedia saat ini. Periksa ulang kontrak endpoint dan implementasi backend sebelum menganggap suatu item selesai.
 
-- QRIS di web saat ini belum terhubung ke payment gateway sungguhan; kredensial merchant, verifikasi webhook produksi, rekonsiliasi, dan refund harus disiapkan.
+- Endpoint gateway QRIS dinamis hanya untuk pesanan lama dan tidak digunakan oleh alur web QR baru.
 - Pengiriman push notification dan pengelolaan token perangkat belum siap; WebSocket hanya mencakup pembaruan realtime saat aplikasi aktif.
 - Android memiliki retry terjadwal, sedangkan iOS belum memiliki jaminan sync berkala di background. Sync saat foreground/reconnect tetap wajib.
 - API kategori pengeluaran dan satuan bahan baku belum tersedia. Akibatnya pembuatan pengeluaran, bahan baku yang memerlukan satuan, pembelian, dan opname belum dapat diselesaikan end-to-end.
@@ -330,10 +328,10 @@ Gap berikut dicatat dari integrasi frontend dan backend yang tersedia saat ini. 
 
 - Fokus 1 outlet. Gambaran multi-outlet hanya referensi di Lampiran A.
 - Tidak ada PPN dan service charge.
-- Pembayaran: tunai dan QRIS. Di kasir memakai QRIS statis (dikonfirmasi manual oleh kasir, tetap jalan offline). Di QR menu memakai QRIS dinamis lewat payment gateway.
+- Pembayaran: tunai dan QRIS statis dicatat di aplikasi kasir. Pesanan QR tetap belum dibayar sampai kasir mencatat pembayarannya.
 - Kasir hanya 1 akun yang bisa dipakai di beberapa perangkat (jumlah perangkat aktif dibatasi dan bisa diatur), dan boleh melihat semua data laporan, pengeluaran, kas, dan grafik untuk semua tanggal.
 - QR menu bersifat opsional: pelanggan boleh memesan lewat QR atau langsung ke kasir.
-- Pesanan QR dengan QRIS otomatis diterima setelah lunas. Pesanan QR tunai disetujui kasir dulu, lalu kasir menyerahkan nota langsung ke pelanggan.
+- QR Menu tidak meminta nomor meja atau metode pembayaran; pesanan masuk notifikasi Inbox kasir untuk dibayar, dicetak, lalu diterima.
 - Delivery hanya lewat platform (GoFood dkk.), tanpa kurir sendiri dan ongkir. Delivery tidak tersedia di QR menu.
 - QR menu berupa web ringan.
 - Diskon manual saja. Member dan voucher belum ada konsep dari klien, jadi di luar lingkup.
@@ -343,7 +341,7 @@ Gap berikut dicatat dari integrasi frontend dan backend yang tersedia saat ini. 
 - Merek dan tipe printer thermal belum dipilih. Syarat yang disarankan: Bluetooth, mendukung ESC/POS, lebar kertas 58 mm atau 80 mm.
 - Apakah perlu versi iOS? Dokumen ini mengasumsikan Android dulu.
 - Apakah HPP dan laba juga boleh dilihat kasir? Dokumen ini mengasumsikan tidak.
-- Payment gateway mana yang dipilih untuk QRIS dinamis, dan apakah dokumen usaha untuk mendaftar merchant sudah siap?
+- Apakah outlet akan mengaktifkan QRIS statis di kasir, dan bagaimana kasir akan memverifikasi pembayaran yang masuk?
 
 ## 16. Langkah Selanjutnya
 
@@ -366,12 +364,14 @@ Lampiran ini hanya gambaran arah jika Jou Coffee membuka cabang. Tidak masuk roa
 | Laporan | Satu laporan | Laporan per outlet, dan gabungan semua outlet untuk Super Admin |
 | Sinkronisasi | Satu cursor sync | Pull difilter per outlet, cursor per outlet dan perangkat |
 | Nomor struk | Kode perangkat, tanggal, urut | Kode outlet ditambahkan di awal nomor |
-| QR menu | Satu set QR meja | Token meja dan notifikasi dipisah per outlet |
+| QR menu | QR Menu tanpa nomor meja | Token QR dan notifikasi dipisah per outlet |
 | Pajak dan service charge | Tidak ada | Bisa diatur per outlet bila dibutuhkan |
 
 Menambah outlet_id belakangan butuh migrasi di server dan di SQLite semua perangkat. Perkiraan kasar tambahan pekerjaannya 3–4 sprint, terutama untuk migrasi data dan pengujian sinkronisasi.
 
-## Lampiran B. Pembayaran QRIS Dinamis di QR Menu dan Keamanannya
+## Lampiran B. Konsep Lama QRIS Dinamis di QR Menu (Tidak Dipakai di Alur Saat Ini)
+
+Lampiran ini menyimpan rancangan pembayaran QRIS dinamis terdahulu sebagai referensi keamanan. Fitur tersebut bukan alur QR Menu saat ini: web QR tidak membuat tagihan atau memproses pembayaran; pesanan dibayar dan dicetak oleh kasir.
 
 Pembayaran QRIS di QR menu aman bila uangnya diproses payment gateway berizin, bukan oleh aplikasi sendiri, dan status lunas hanya dipercaya dari notifikasi server gateway. QRIS di QR menu harus QRIS dinamis lewat gateway, karena QRIS statis tidak bisa memberi tahu sistem secara otomatis bahwa pelanggan sudah bayar. Fitur ini bagian dari QR menu dan membuat pesanan QRIS otomatis diterima setelah lunas, tanpa approval kasir. Di kasir (POS), QRIS tetap memakai QRIS statis yang dikonfirmasi manual.
 

@@ -1,7 +1,10 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, DateTime, BigInteger, func
+from sqlalchemy import Column, String, DateTime, BigInteger, Boolean, ForeignKey
+from sqlalchemy.orm import declared_attr
 from app.extensions import db
+
+DEFAULT_OUTLET_ID = "00000000-0000-0000-0000-000000000001"
 
 
 def get_utc_now():
@@ -36,4 +39,23 @@ class SyncBaseModel(db.Model):
     def query_active(cls):
         """Query excluding soft-deleted records."""
         return cls.query.filter(cls.deleted_at.is_(None))
+
+
+class Outlet(SyncBaseModel):
+    __tablename__ = "outlets"
+
+    name = Column(String(120), nullable=False, unique=True)
+    is_active = Column(Boolean, default=True, nullable=False)
+    is_default = Column(Boolean, default=False, nullable=False)
+
+
+class OutletScopedModel:
+    @declared_attr
+    def outlet_id(cls):
+        return Column(
+            String(36),
+            ForeignKey("outlets.id"),
+            nullable=False,
+            index=True,
+        )
 

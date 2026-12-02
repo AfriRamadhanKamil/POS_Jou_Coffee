@@ -6,6 +6,10 @@ export default defineConfig({
   server: {
     proxy: {
       '/api/v1': 'http://127.0.0.1:5000',
+      '/socket.io': {
+        target: 'http://127.0.0.1:5000',
+        ws: true,
+      },
     },
   },
   plugins: [
